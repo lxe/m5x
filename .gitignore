@@ -1,0 +1,9 @@
+/target
+/serve.log
+*.metallib
+*.mp4
+*.cast
+*.gif
+.DS_Store
+__pycache__/
+*.pyc

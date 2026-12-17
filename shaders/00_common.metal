@@ -1,0 +1,699 @@
+// ============================================================================
+// m5x — 00_common.metal
+// Metal 4.1 (Apple M5 Ultra / 80-core) shared types, LUTs, Wide Residual
+// fused write+read+RMSNorm (+ optional unnormalized H32), LayerNorm, clamped
+// ReLU^2, MTP input fusion, and argmax utilities.
+// ============================================================================
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// ----------------------------------------------------------------------------
+// Shared Parameter Structs (must match native/src/engine.mm byte-for-byte)
+// ----------------------------------------------------------------------------
+struct GemmParams {
+    uint M, N, K;
+    uint pad;
+};
+
+struct WideParams {
+    uint M, D, num_streams;
+    uint flags; // bit0: do_write, bit1: extra_update, bit2: do_read1, bit3: do_read2, bit4: h32_out1, bit5: h32_out2
+    float eps1, eps2, max_forget;
+    uint pad;
+};
+
+struct NormParams {
+    uint M, D;
+    float eps;
+    uint h32_out;
+};
+
+struct ClampRelu2Params {
+    uint numel;
+    float clamp_scale;
+    float inv_clamp_scale;
+    uint pad;
+};
+
+struct GdpConvParams {
+    uint M, C, conv_k;
+    uint is_spec_verify; // if 1, do not overwrite conv_state; write conv_win[3+M]
+};
+
+struct GdpDecayParams {
+    uint M, H, num_hh;
+    uint has_lb;
+    float lb;
+    uint pad;
+};
+
+struct GdpRecurParams {
+    uint M, H, K_dim, V_dim, num_hh;
+    uint q_dim, k_dim, v_dim;
+    uint is_spec_verify; // if 1, read S_base without overwriting; write compact replay buffers
+    float q_scale;       // 1 / sqrt(K_dim)
+    uint pad0, pad1;
+};
+
+struct GdpCommitParams {
+    uint n_layers, n_keep, H, K_dim, V_dim, num_hh, C_conv, conv_k;
+    uint max_spec_M;
+    uint pad0, pad1, pad2;
+};
+
+struct GdpONormParams {
+    uint M, H, V_dim;
+    float eps;
+    uint h32_out;
+    uint pad;
+};
+
+struct DsaKvParams {
+    uint M, q_dim, kv_dim, start_pos;
+};
+
+struct DsaIdxParams {
+    uint M, H, D, seq_len, start_pos, topk;
+    float weight_scale;
+    uint is_prefill;
+};
+
+struct DsaAttnParams {
+    uint M, H, D, seq_len, start_pos, topk;
+    uint use_sparse; // 1 if seq_len > topk
+    uint n_splits;
+    float scale;     // 1 / sqrt(D)
+    uint h32_out;
+    uint pad0, pad1;
+};
+
+struct MoeGateParams {
+    uint M, E, K, topk;
+    float route_scale;
+    float swift_thresh;
+    uint bias_on_logits; // 1=Flash ("logit"), 0=Nano ("score")
+    uint pad;
+};
+
+struct MoeParams {
+    uint M, N, K, topk, num_pairs;
+    float clamp_scale;
+    float inv_clamp_scale;
+    uint pad;
+};
+
+struct MoeReduceParams {
+    uint M, D, topk;
+    float eps;
+    uint h32_out;
+    uint pad;
+};
+
+struct GatherParams {
+    uint V_short, K;
+};
+
+struct DedupExp {
+    uint exp_id;
+    uint count;
+    uint tok_ids[12];
+    float weights[12];
+    uint pair_ids[12];
+};
+
+struct MoeTile {
+    uint exp_id;
+    uint start_pair;
+    uint count;
+    uint m_off;
+};
+
+// ----------------------------------------------------------------------------
+// Fast Helpers: E2M1 FP4, E8M0 Scale, Unnormalized FWHT-32, Clamped ReLU^2
+// ----------------------------------------------------------------------------
+constant float FP4_LUT[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+inline float decode_e8m0(uchar e) {
+    return as_type<float>(uint(e) << 23);
+}
+
+inline bfloat decode_e8m0_bf(uchar e) {
+    return bfloat(as_type<float>(uint(e) << 23));
+}
+
+inline float4 decode_fp4x4(ushort u) {
+    return float4(
+        FP4_LUT[u & 0xFu],
+        FP4_LUT[(u >> 4) & 0xFu],
+        FP4_LUT[(u >> 8) & 0xFu],
+        FP4_LUT[(u >> 12) & 0xFu]
+    );
+}
+
+inline float clamped_relu2_f(float x, float scale, float inv_scale) {
+    float c = scale * tanh(x * inv_scale);
+    float r = max(0.0f, float(bfloat(c)));
+    return r * r;
+}
+
+inline float fast_silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+inline float fast_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// 32-point unnormalized Walsh-Hadamard across 32 lanes (1 elem/lane)
+inline float fwht32_lane1(float v, uint lane) {
+    #pragma unroll
+    for (uint s = 1u; s <= 16u; s <<= 1) {
+        float p = simd_shuffle_xor(v, s);
+        v = ((lane & s) == 0u) ? (v + p) : (p - v);
+    }
+    return v;
+}
+
+// 32-point unnormalized Walsh-Hadamard across 8 consecutive lanes (4 elems/lane, zero smem!)
+inline float4 fwht32_lane4(float4 v, uint lane) {
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    { float4 p = simd_shuffle_xor(v, 1u); v = ((lane & 1u) == 0u) ? (v + p) : (p - v); }
+    { float4 p = simd_shuffle_xor(v, 2u); v = ((lane & 2u) == 0u) ? (v + p) : (p - v); }
+    { float4 p = simd_shuffle_xor(v, 4u); v = ((lane & 4u) == 0u) ? (v + p) : (p - v); }
+    return v;
+}
+
+// ----------------------------------------------------------------------------
+// 1. Embedding Lookup -> Broadcast into 3 Wide Residual Streams
+// ----------------------------------------------------------------------------
+kernel void embed_init_wide(
+    device const int*    tok_ids [[buffer(0)]],
+    device const bfloat* embed   [[buffer(1)]],
+    device bfloat*       streams [[buffer(2)]], // [M, num_streams, D]
+    constant WideParams& P       [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg  [[threadgroup_position_in_grid]]
+) {
+    const uint m = tg;
+    if (m >= P.M) return;
+    const uint D = P.D;
+    const uint ns = P.num_streams;
+    const int id = tok_ids[m];
+    device const bfloat* src = embed + ulong(id) * D;
+    device bfloat* dst = streams + ulong(m) * ns * D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        bfloat4 v = *reinterpret_cast<device const bfloat4*>(src + d);
+        for (uint s = 0u; s < ns; ++s) {
+            *reinterpret_cast<device bfloat4*>(dst + ulong(s) * D + d) = v;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Fused Wide Residual Write + Dual Read + RMSNorm (+ optional H32 rotation)
+//    1 TG of 256 threads (8 SGs) per token row m.
+//    Every thread processes 4 contiguous channels per stride (1024 channels/iter),
+//    so fwht32_lane4 works directly in registers with ZERO smem barriers!
+// ----------------------------------------------------------------------------
+kernel void wide_write_read_norm(
+    device bfloat*       streams     [[buffer(0)]], // [M, 3, D] (updated in-place if do_write)
+    device const bfloat* update1     [[buffer(1)]], // [M, D]
+    device const bfloat* update2     [[buffer(2)]], // [M, D] (extra_update, e.g. shared_out)
+    device const bfloat* write_logit [[buffer(3)]], // [3]
+    device const bfloat* ret_logit   [[buffer(4)]], // [3]
+    device const bfloat* read_logit1 [[buffer(5)]], // [3]
+    device const bfloat* norm_w1     [[buffer(6)]], // [D]
+    device bfloat*       out1        [[buffer(7)]], // [M, D]
+    device bfloat*       out1_h      [[buffer(8)]], // [M, D] (if h32_out1)
+    device const bfloat* read_logit2 [[buffer(9)]], // [3]
+    device const bfloat* norm_w2     [[buffer(10)]],// [D]
+    device bfloat*       out2        [[buffer(11)]],// [M, D]
+    device bfloat*       out2_h      [[buffer(12)]],// [M, D] (if h32_out2)
+    constant WideParams& P           [[buffer(13)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    const bool do_write  = (P.flags & 1u) != 0u;
+    const bool has_extra = (P.flags & 2u) != 0u;
+    const bool do_read1  = (P.flags & 4u) != 0u;
+    const bool do_read2  = (P.flags & 8u) != 0u;
+    const bool h32_1     = (P.flags & 16u) != 0u;
+    const bool h32_2     = (P.flags & 32u) != 0u;
+
+    float wf[3], rf[3], f1[3], f2[3];
+    if (do_write) {
+        for (uint s = 0u; s < 3u; ++s) {
+            wf[s] = float(bfloat(2.0f * fast_sigmoid(float(write_logit[s]))));
+            rf[s] = float(bfloat(1.0f - P.max_forget * fast_sigmoid(-float(ret_logit[s]))));
+        }
+    }
+    if (do_read1) {
+        for (uint s = 0u; s < 3u; ++s) f1[s] = float(bfloat(fast_sigmoid(float(read_logit1[s]))));
+    }
+    if (do_read2) {
+        for (uint s = 0u; s < 3u; ++s) f2[s] = float(bfloat(fast_sigmoid(float(read_logit2[s]))));
+    }
+
+    device bfloat* s0p = streams + ulong(m) * 3u * D;
+    device bfloat* s1p = s0p + D;
+    device bfloat* s2p = s1p + D;
+    device const bfloat* u1p = update1 + ulong(m) * D;
+    device const bfloat* u2p = update2 + ulong(m) * D;
+
+    float ss1 = 0.0f, ss2 = 0.0f;
+    // Pass 1: optional in-place stream update + accumulate RMS sums
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(s0p + d));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(s1p + d));
+        float4 x2 = float4(*reinterpret_cast<device const bfloat4*>(s2p + d));
+        if (do_write) {
+            float4 u = float4(*reinterpret_cast<device const bfloat4*>(u1p + d));
+            if (has_extra) {
+                u += float4(*reinterpret_cast<device const bfloat4*>(u2p + d));
+            }
+            x0 = float4(bfloat4(x0 * rf[0] + u * wf[0]));
+            x1 = float4(bfloat4(x1 * rf[1] + u * wf[1]));
+            x2 = float4(bfloat4(x2 * rf[2] + u * wf[2]));
+            *reinterpret_cast<device bfloat4*>(s0p + d) = bfloat4(x0);
+            *reinterpret_cast<device bfloat4*>(s1p + d) = bfloat4(x1);
+            *reinterpret_cast<device bfloat4*>(s2p + d) = bfloat4(x2);
+        }
+        if (do_read1) {
+            float4 mix1 = float4(bfloat4(x0 * f1[0] + x1 * f1[1] + x2 * f1[2]));
+            ss1 += dot(mix1, mix1);
+        }
+        if (do_read2) {
+            float4 mix2 = float4(bfloat4(x0 * f2[0] + x1 * f2[1] + x2 * f2[2]));
+            ss2 += dot(mix2, mix2);
+        }
+    }
+
+    if (!do_read1 && !do_read2) return;
+
+    threadgroup float sm_ss1[8];
+    threadgroup float sm_ss2[8];
+    ss1 = simd_sum(ss1);
+    ss2 = simd_sum(ss2);
+    if (lane == 0u) { sm_ss1[sg] = ss1; sm_ss2[sg] = ss2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot1 = (lane < 8u) ? sm_ss1[lane] : 0.0f;
+    float tot2 = (lane < 8u) ? sm_ss2[lane] : 0.0f;
+    float inv1 = rsqrt(simd_sum(tot1) / float(D) + P.eps1);
+    float inv2 = rsqrt(simd_sum(tot2) / float(D) + P.eps2);
+
+    device bfloat* o1p  = out1   + ulong(m) * D;
+    device bfloat* o1hp = out1_h + ulong(m) * D;
+    device bfloat* o2p  = out2   + ulong(m) * D;
+    device bfloat* o2hp = out2_h + ulong(m) * D;
+
+    // Pass 2: normalize and write (streams are hot in L1 cache!)
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(s0p + d));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(s1p + d));
+        float4 x2 = float4(*reinterpret_cast<device const bfloat4*>(s2p + d));
+        if (do_read1) {
+            float4 mix1 = float4(bfloat4(x0 * f1[0] + x1 * f1[1] + x2 * f1[2]));
+            float4 w1 = float4(*reinterpret_cast<device const bfloat4*>(norm_w1 + d));
+            bfloat4 y1 = bfloat4(mix1 * inv1 * w1);
+            *reinterpret_cast<device bfloat4*>(o1p + d) = y1;
+            if (h32_1) {
+                float4 h = fwht32_lane4(float4(y1), lane);
+                *reinterpret_cast<device bfloat4*>(o1hp + d) = bfloat4(h);
+            }
+        }
+        if (do_read2) {
+            float4 mix2 = float4(bfloat4(x0 * f2[0] + x1 * f2[1] + x2 * f2[2]));
+            float4 w2 = float4(*reinterpret_cast<device const bfloat4*>(norm_w2 + d));
+            bfloat4 y2 = bfloat4(mix2 * inv2 * w2);
+            *reinterpret_cast<device bfloat4*>(o2p + d) = y2;
+            if (h32_2) {
+                float4 h = fwht32_lane4(float4(y2), lane);
+                *reinterpret_cast<device bfloat4*>(o2hp + d) = bfloat4(h);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Standard RMSNorm, Residual+RMSNorm, LayerNorm, Clamped ReLU^2, MTP Concat
+// ----------------------------------------------------------------------------
+kernel void rmsnorm_bf16(
+    device const bfloat* X     [[buffer(0)]],
+    device const bfloat* W     [[buffer(1)]],
+    device bfloat*       Y     [[buffer(2)]],
+    device bfloat*       Y_h   [[buffer(3)]],
+    constant NormParams& P     [[buffer(4)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    device const bfloat* xp = X + ulong(m) * D;
+    float ss = 0.0f;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d));
+        ss += dot(x, x);
+    }
+    threadgroup float sm[8];
+    ss = simd_sum(ss);
+    if (lane == 0u) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = (lane < 8u) ? sm[lane] : 0.0f;
+    float inv = rsqrt(simd_sum(tot) / float(D) + P.eps);
+
+    device bfloat* yp  = Y   + ulong(m) * D;
+    device bfloat* yhp = Y_h + ulong(m) * D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d));
+        float4 w = float4(*reinterpret_cast<device const bfloat4*>(W + d));
+        bfloat4 y = bfloat4(x * inv * w);
+        *reinterpret_cast<device bfloat4*>(yp + d) = y;
+        if (P.h32_out) {
+            *reinterpret_cast<device bfloat4*>(yhp + d) = bfloat4(fwht32_lane4(float4(y), lane));
+        }
+    }
+}
+
+// MTP residual add + RMSNorm: res += delta; Y = rmsnorm(res) * W
+kernel void rmsnorm_add_bf16(
+    device bfloat*       res   [[buffer(0)]],
+    device const bfloat* delta [[buffer(1)]],
+    device const bfloat* extra [[buffer(2)]], // optional extra (if flags=2), else unused
+    device const bfloat* W     [[buffer(3)]],
+    device bfloat*       Y     [[buffer(4)]],
+    device bfloat*       Y_h   [[buffer(5)]],
+    constant NormParams& P     [[buffer(6)]], // h32_out bit0: write Y_h, bit1: add extra
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    const bool add_extra = (P.h32_out & 2u) != 0u;
+    const bool do_h32    = (P.h32_out & 1u) != 0u;
+    device bfloat* rp = res + ulong(m) * D;
+    device const bfloat* dp = delta + ulong(m) * D;
+    device const bfloat* ep = extra + ulong(m) * D;
+
+    float ss = 0.0f;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 r = float4(*reinterpret_cast<device const bfloat4*>(rp + d));
+        float4 dl = float4(*reinterpret_cast<device const bfloat4*>(dp + d));
+        if (add_extra) dl += float4(*reinterpret_cast<device const bfloat4*>(ep + d));
+        bfloat4 nr = bfloat4(r + dl);
+        *reinterpret_cast<device bfloat4*>(rp + d) = nr;
+        float4 nf = float4(nr);
+        ss += dot(nf, nf);
+    }
+    threadgroup float sm[8];
+    ss = simd_sum(ss);
+    if (lane == 0u) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = (lane < 8u) ? sm[lane] : 0.0f;
+    float inv = rsqrt(simd_sum(tot) / float(D) + P.eps);
+
+    device bfloat* yp  = Y   + ulong(m) * D;
+    device bfloat* yhp = Y_h + ulong(m) * D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 nf = float4(*reinterpret_cast<device const bfloat4*>(rp + d));
+        float4 w  = float4(*reinterpret_cast<device const bfloat4*>(W + d));
+        bfloat4 y = bfloat4(nf * inv * w);
+        *reinterpret_cast<device bfloat4*>(yp + d) = y;
+        if (do_h32) {
+            *reinterpret_cast<device bfloat4*>(yhp + d) = bfloat4(fwht32_lane4(float4(y), lane));
+        }
+    }
+}
+
+// Standard LayerNorm with weight + bias (used by DSA indexer q_input_norm!)
+kernel void layernorm_bf16(
+    device const bfloat* X   [[buffer(0)]],
+    device const bfloat* W   [[buffer(1)]],
+    device const bfloat* B   [[buffer(2)]],
+    device bfloat*       Y   [[buffer(3)]],
+    device bfloat*       Y_h [[buffer(4)]],
+    constant NormParams& P   [[buffer(5)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    device const bfloat* xp = X + ulong(m) * D;
+    float sum = 0.0f;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d));
+        sum += x.x + x.y + x.z + x.w;
+    }
+    threadgroup float sm[8];
+    sum = simd_sum(sum);
+    if (lane == 0u) sm[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = simd_sum((lane < 8u) ? sm[lane] : 0.0f) / float(D);
+
+    float var = 0.0f;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d)) - mean;
+        var += dot(x, x);
+    }
+    var = simd_sum(var);
+    if (lane == 0u) sm[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rstd = rsqrt(simd_sum((lane < 8u) ? sm[lane] : 0.0f) / float(D) + P.eps);
+
+    device bfloat* yp  = Y   + ulong(m) * D;
+    device bfloat* yhp = Y_h + ulong(m) * D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d));
+        float4 w = float4(*reinterpret_cast<device const bfloat4*>(W + d));
+        float4 b = float4(*reinterpret_cast<device const bfloat4*>(B + d));
+        bfloat4 y = bfloat4((x - mean) * rstd * w + b);
+        *reinterpret_cast<device bfloat4*>(yp + d) = y;
+        if (P.h32_out) {
+            *reinterpret_cast<device bfloat4*>(yhp + d) = bfloat4(fwht32_lane4(float4(y), lane));
+        }
+    }
+}
+
+// Standalone clamped ReLU^2 + optional H32 rotation (for dense FFN & shared expert w1->w2!)
+kernel void clamped_relu2_bf16(
+    device bfloat*             X   [[buffer(0)]],
+    device bfloat*             X_h [[buffer(1)]],
+    constant ClampRelu2Params& P   [[buffer(2)]], // pad bit0: h32_out
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg   [[threadgroup_position_in_grid]]
+) {
+    uint base = (tg * 128u + tid) * 4u;
+    if (base >= P.numel) return;
+    float4 x = float4(*reinterpret_cast<device const bfloat4*>(X + base));
+    float4 y = float4(
+        clamped_relu2_f(x.x, P.clamp_scale, P.inv_clamp_scale),
+        clamped_relu2_f(x.y, P.clamp_scale, P.inv_clamp_scale),
+        clamped_relu2_f(x.z, P.clamp_scale, P.inv_clamp_scale),
+        clamped_relu2_f(x.w, P.clamp_scale, P.inv_clamp_scale)
+    );
+    bfloat4 yb = bfloat4(y);
+    *reinterpret_cast<device bfloat4*>(X + base) = yb;
+    if (P.pad & 1u) {
+        *reinterpret_cast<device bfloat4*>(X_h + base) = bfloat4(fwht32_lane4(float4(yb), lane));
+    }
+}
+
+// MTP input prep: concat [RMSNorm(embed[tok], norm_e), RMSNorm(hidden, norm_h)] -> [M, 2*D]
+kernel void mtp_concat_norm(
+    device const int*    tok_ids [[buffer(0)]],
+    device const bfloat* embed   [[buffer(1)]],
+    device const bfloat* hidden  [[buffer(2)]], // [M, D]
+    device const bfloat* norm_e  [[buffer(3)]], // [D]
+    device const bfloat* norm_h  [[buffer(4)]], // [D]
+    device bfloat*       out_cat [[buffer(5)]], // [M, 2*D]
+    device bfloat*       out_h32 [[buffer(6)]], // [M, 2*D] if h32_out
+    constant NormParams& P       [[buffer(7)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    device const bfloat* ep = embed  + ulong(tok_ids[m]) * D;
+    device const bfloat* hp = hidden + ulong(m) * D;
+    float sse = 0.0f, ssh = 0.0f;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 e = float4(*reinterpret_cast<device const bfloat4*>(ep + d));
+        float4 h = float4(*reinterpret_cast<device const bfloat4*>(hp + d));
+        sse += dot(e, e);
+        ssh += dot(h, h);
+    }
+    threadgroup float sme[8], smh[8];
+    sse = simd_sum(sse); ssh = simd_sum(ssh);
+    if (lane == 0u) { sme[sg] = sse; smh[sg] = ssh; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inve = rsqrt(simd_sum((lane < 8u) ? sme[lane] : 0.0f) / float(D) + P.eps);
+    float invh = rsqrt(simd_sum((lane < 8u) ? smh[lane] : 0.0f) / float(D) + P.eps);
+
+    device bfloat* o1  = out_cat + ulong(m) * 2u * D;
+    device bfloat* o2  = o1 + D;
+    device bfloat* o1h = out_h32 + ulong(m) * 2u * D;
+    device bfloat* o2h = o1h + D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 e  = float4(*reinterpret_cast<device const bfloat4*>(ep + d));
+        float4 we = float4(*reinterpret_cast<device const bfloat4*>(norm_e + d));
+        bfloat4 ye = bfloat4(e * inve * we);
+        *reinterpret_cast<device bfloat4*>(o1 + d) = ye;
+
+        float4 h  = float4(*reinterpret_cast<device const bfloat4*>(hp + d));
+        float4 wh = float4(*reinterpret_cast<device const bfloat4*>(norm_h + d));
+        bfloat4 yh = bfloat4(h * invh * wh);
+        *reinterpret_cast<device bfloat4*>(o2 + d) = yh;
+
+        if (P.h32_out) {
+            *reinterpret_cast<device bfloat4*>(o1h + d) = bfloat4(fwht32_lane4(float4(ye), lane));
+            *reinterpret_cast<device bfloat4*>(o2h + d) = bfloat4(fwht32_lane4(float4(yh), lane));
+        }
+    }
+}
+
+// Standalone H32 transform (e.g. for routed_expert_down_proj / up_proj inputs when needed)
+kernel void hadamard32_bf16(
+    device const bfloat* X   [[buffer(0)]],
+    device bfloat*       Y   [[buffer(1)]],
+    constant NormParams& P   [[buffer(2)]], // M, D
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    device const bfloat* xp = X + ulong(m) * D;
+    device bfloat* yp = Y + ulong(m) * D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d));
+        *reinterpret_cast<device bfloat4*>(yp + d) = bfloat4(fwht32_lane4(x, lane));
+    }
+}
+
+// Gather BF16 rows by ID (for truncated draft vocab shortlist!)
+kernel void gather_bf16_rows(
+    device const bfloat* src [[buffer(0)]],
+    device const int*    ids [[buffer(1)]],
+    device bfloat*       dst [[buffer(2)]],
+    constant GatherParams& P [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    if (row >= P.V_short) return;
+    const uint K = P.K;
+    device const bfloat* sp = src + ulong(ids[row]) * K;
+    device bfloat* dp = dst + ulong(row) * K;
+    for (uint k = tid * 8u; k < K; k += 1024u) {
+        *reinterpret_cast<device uint4*>(dp + k) = *reinterpret_cast<device const uint4*>(sp + k);
+    }
+}
+
+// Multi-token argmax reduction across TG partials (1 TG of 256T per slot m)
+kernel void reduce_tg_argmax_multi(
+    device const float* tg_vals [[buffer(0)]],
+    device const int*   tg_idxs [[buffer(1)]],
+    device int*         out_id  [[buffer(2)]],
+    device float*       out_val [[buffer(3)]],
+    constant uint2&     P       [[buffer(4)]], // x = n_tgs, y = M
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.y) return;
+    const uint n = P.x;
+    device const float* vp = tg_vals + ulong(m) * n;
+    device const int*   ip = tg_idxs + ulong(m) * n;
+    float best_v = -1e30f;
+    int   best_i = 0;
+    for (uint i = tid; i < n; i += 256u) {
+        float v = vp[i];
+        int   idx = ip[i];
+        if (v > best_v || (v == best_v && idx < best_i)) { best_v = v; best_i = idx; }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        int   oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    threadgroup float sv[8];
+    threadgroup int   si[8];
+    if (lane == 0u) { sv[sg] = best_v; si[sg] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        best_v = (lane < 8u) ? sv[lane] : -1e30f;
+        best_i = (lane < 8u) ? si[lane] : 0;
+        for (uint off = 4u; off > 0u; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, off);
+            int   oi = simd_shuffle_down(best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0u) {
+            out_id[m] = best_i;
+            out_val[m] = best_v;
+        }
+    }
+}
+
+// Direct argmax over logits[M, V] (1 TG of 256T per slot m)
+kernel void logits_argmax(
+    device const float* logits [[buffer(0)]],
+    device int*         out_id [[buffer(1)]],
+    device float*       out_val[[buffer(2)]],
+    constant uint2&     P      [[buffer(3)]], // x = V, y = M
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.y) return;
+    const uint V = P.x;
+    device const float* lp = logits + ulong(m) * V;
+    float best_v = -1e30f;
+    int   best_i = 0;
+    for (uint i = tid; i < V; i += 256u) {
+        float v = lp[i];
+        if (v > best_v) { best_v = v; best_i = int(i); }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(best_v, off);
+        int   oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    threadgroup float sv[8];
+    threadgroup int   si[8];
+    if (lane == 0u) { sv[sg] = best_v; si[sg] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        best_v = (lane < 8u) ? sv[lane] : -1e30f;
+        best_i = (lane < 8u) ? si[lane] : 0;
+        for (uint off = 4u; off > 0u; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, off);
+            int   oi = simd_shuffle_down(best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0u) { out_id[m] = best_i; out_val[m] = best_v; }
+    }
+}
