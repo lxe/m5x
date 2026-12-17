@@ -78,9 +78,9 @@ impl GenStats {
     }
 }
 
-/// Fast 3-gram context-lookup copy drafter (finds recent repetitions / code edits).
+/// Fast longest-suffix 4-slot context copy drafter (O(1) lookup, finds verbatim code/edit repeats).
 struct NgramIndex {
-    table: HashMap<(i32, i32, i32), usize>,
+    table: HashMap<(i32, i32, i32), [u32; 4]>,
 }
 
 impl NgramIndex {
@@ -93,25 +93,54 @@ impl NgramIndex {
     fn ingest(&mut self, seq: &[i32], start: usize) {
         let s = start.max(2);
         for i in s..seq.len() {
-            self.table.insert((seq[i - 2], seq[i - 1], seq[i]), i);
+            let key = (seq[i - 2], seq[i - 1], seq[i]);
+            let pos = (i + 1) as u32; // 1-based so 0 = empty
+            self.table
+                .entry(key)
+                .and_modify(|slots| {
+                    slots[3] = slots[2];
+                    slots[2] = slots[1];
+                    slots[1] = slots[0];
+                    slots[0] = pos;
+                })
+                .or_insert([pos, 0, 0, 0]);
         }
     }
 
-    /// Look up continuation after `seq.last()`. Returns up to `max_len` copied tokens.
-    fn lookup(&self, seq: &[i32], max_len: usize) -> Vec<i32> {
+    /// Look up best continuation after `seq.last()` by longest backward suffix match.
+    /// Returns `(match_len, copied_tokens)`.
+    fn lookup_scored(&self, seq: &[i32], max_len: usize) -> (usize, Vec<i32>) {
         if seq.len() < 4 || max_len == 0 {
-            return Vec::new();
+            return (0, Vec::new());
         }
         let n = seq.len();
         let key = (seq[n - 3], seq[n - 2], seq[n - 1]);
-        if let Some(&pos) = self.table.get(&key) {
-            if pos + 1 < n {
-                let avail = (n - 1 - pos).min(max_len);
-                return seq[pos + 1..pos + 1 + avail].to_vec();
+        let Some(&slots) = self.table.get(&key) else {
+            return (0, Vec::new());
+        };
+        let mut best_match = 0usize;
+        let mut best_pos = 0usize;
+        for &raw in &slots {
+            if raw == 0 { break; }
+            let pos = (raw - 1) as usize;
+            if pos + 1 >= n { continue; }
+            let mut m = 3usize;
+            let lim = pos.min(n - 1).min(31);
+            while m <= lim && seq[pos - m] == seq[n - 1 - m] {
+                m += 1;
+            }
+            if m > best_match {
+                best_match = m;
+                best_pos = pos;
             }
         }
-        Vec::new()
+        if best_match >= 3 {
+            let avail = (n - 1 - best_pos).min(max_len);
+            return (best_match, seq[best_pos + 1..best_pos + 1 + avail].to_vec());
+        }
+        (0, Vec::new())
     }
+
 }
 
 
@@ -347,42 +376,134 @@ where
         ngram.ingest(&seq, 2);
     }
 
-    // Monotone EMA verify-latency cost model (ms for M=1..12)
+    // Online-calibrated monotone EMA verify-latency cost model (ms for M=1..12)
+    // + calibrated MTP confidence + cursor-locked suffix copy drafter!
     let mut cur_pos = total_prompt; // position where `first_tok` will be fed!
     let mut last_tok = first_tok;
-    let k_mtp = params.mtp_steps.clamp(1, 5);
+    let base_k = params.mtp_steps.clamp(1, 8);
+    let mut ema_fwd = [0.0f64; 13];
+    for m in 1..=12 {
+        ema_fwd[m] = 8.0 + 1.4 * ((m - 1) as f64);
+    }
+    let mut ema_draft_ms: f64 = 1.8;
+    let mut ema_acc: f32 = 2.5;
+    let mut ema_cal_acc = [0.75f32; 12];
+    let mut ema_cal_conf = [0.75f32; 12];
+    let mut copy_lock: u32 = 0;
+
+    // Pre-drafted MTP buffer from fused commit_and_draft_mtp (eliminates 3-5 GPU syncs/step!)
+    let mut pending_mtp: Option<(Vec<i32>, Vec<f32>)> = None;
 
     while generated.len() < params.max_tokens as usize && (cur_pos + 1) < eng.max_seq_len {
         let rem = (params.max_tokens as usize - generated.len()).min((eng.max_seq_len - cur_pos - 1) as usize);
 
         if active_mtp && rem >= 2 {
-            let k_want = k_mtp.min((rem - 1) as u32).min(8);
+            // Adaptive draft horizon: escalate when model acceptance is high!
+            let adapt_k: u32 = if ema_acc >= 4.2 {
+                (base_k + 2).min(8)
+            } else if ema_acc >= 3.0 {
+                (base_k + 1).min(7)
+            } else {
+                base_k
+            };
+            let k_want = adapt_k.min((rem - 1) as u32).min(8);
 
-            let (drafts, n_acc_drafts, bonus_tok) = if greedy {
-                let (mtp_drafts, _conf, d_ms) = eng.mtp_draft(last_tok, cur_pos - 1, k_want, params.use_shortlist);
-                stats.mtp_draft_ms += d_ms;
-
-                let mut drafts = mtp_drafts;
-                if params.use_ngram {
-                    let ng = ngram.lookup(&seq, 10.min(rem - 1));
-                    if ng.len() >= 8
-                        || (ng.len() > drafts.len()
-                            && drafts.len() >= 2
-                            && ng[0] == drafts[0]
-                            && ng[1] == drafts[1])
-                    {
-                        drafts = ng;
-                        stats.ngram_hits += 1;
+            let (drafts, n_acc_drafts, bonus_tok, used_ngram) = if greedy {
+                // 1. Check confidence-gated suffix/n-gram copy drafter first if cursor-locked or strong match!
+                let ng_cand = if params.use_ngram {
+                    let max_ng = 11.min(rem - 1);
+                    let (mlen, ng) = ngram.lookup_scored(&seq, max_ng);
+                    if (mlen >= 6 && ng.len() >= 4) || (copy_lock > 0 && ng.len() >= 4) {
+                        Some(ng)
+                    } else {
+                        None
                     }
-                }
+                } else {
+                    None
+                };
+
+                let (drafts, used_ng, used_conf): (Vec<i32>, bool, Vec<f32>) = if let Some(ng) = ng_cand {
+                    let _ = pending_mtp.take(); // override pending draft with high-confidence verbatim copy
+                    stats.ngram_hits += 1;
+                    (ng, true, Vec::new())
+                } else {
+                    // Use pre-drafted tokens from previous fused commit_and_draft_mtp, or run initial 1-CB draft!
+                    let (mtp_drafts, mtp_conf) = match pending_mtp.take() {
+                        Some(p) if !p.0.is_empty() => p,
+                        _ => {
+                            let (d, c, d_ms) = eng.mtp_draft(last_tok, cur_pos - 1, k_want, params.use_shortlist);
+                            stats.mtp_draft_ms += d_ms;
+                            if d_ms > 0.2 && d_ms < 40.0 {
+                                ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * d_ms;
+                            }
+                            (d, c)
+                        }
+                    };
+
+                    // Also check if n-gram agrees on first 2 MTP tokens & extends further!
+                    let ng_ext = if params.use_ngram && mtp_drafts.len() >= 2 {
+                        let (mlen, ng) = ngram.lookup_scored(&seq, 11.min(rem - 1));
+                        if ng.len() > mtp_drafts.len()
+                            && ng[0] == mtp_drafts[0]
+                            && (ng[1] == mtp_drafts[1] || mlen >= 4)
+                        {
+                            Some(ng)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(ng) = ng_ext {
+                        stats.ngram_hits += 1;
+                        (ng, true, Vec::new())
+                    } else {
+                        // Sunk-cost-aware expected tok/s optimizer using calibrated MTP confidence!
+                        let max_d = mtp_drafts.len().min(rem - 1).min(11);
+                        let mut cum_p = 1.0f64;
+                        let mut exp_tok = 1.0f64;
+                        let mut best_k: usize = 1;
+                        let mut best_rate = 0.0f64;
+                        for k in 0..max_d {
+                            let mult = (ema_cal_acc[k] / ema_cal_conf[k].max(1e-3)).clamp(0.55, 1.30);
+                            let pk = (mtp_conf[k] * mult).clamp(0.02, 0.99) as f64;
+                            cum_p *= pk;
+                            exp_tok += cum_p;
+                            let m_tot = (k + 2).min(12);
+                            let rate = exp_tok / (ema_draft_ms + ema_fwd[m_tot]);
+                            if rate > best_rate {
+                                best_rate = rate;
+                                best_k = k + 1;
+                            }
+                        }
+                        (mtp_drafts[..best_k].to_vec(), false, mtp_conf[..best_k].to_vec())
+                    }
+                };
 
                 let k_eff = drafts.len().min(11).min(rem - 1);
                 let mut verify_in = Vec::with_capacity(1 + k_eff);
                 verify_in.push(last_tok);
                 verify_in.extend_from_slice(&drafts[..k_eff]);
+                let m_ver = verify_in.len();
 
-                let (_last_arg, _v_ms) = eng.forward(&verify_in, cur_pos, true, true, true);
+                let (_last_arg, v_ms) = eng.forward(&verify_in, cur_pos, true, true, true);
                 stats.verify_steps += 1;
+
+                // Update monotone EMA verify-latency curve!
+                if v_ms > 1.0 && v_ms < 250.0 {
+                    ema_fwd[m_ver] = 0.80 * ema_fwd[m_ver] + 0.20 * v_ms;
+                    for j in (m_ver + 1)..=12 {
+                        if ema_fwd[j] < ema_fwd[j - 1] + 0.6 {
+                            ema_fwd[j] = ema_fwd[j - 1] + 0.6;
+                        }
+                    }
+                    for j in (1..m_ver).rev() {
+                        if ema_fwd[j] > ema_fwd[j + 1] {
+                            ema_fwd[j] = ema_fwd[j + 1];
+                        }
+                    }
+                }
 
                 let mut n_acc = 0usize;
                 let mut bonus = eng.argmax_slot(0);
@@ -396,14 +517,33 @@ where
                         break;
                     }
                 }
-                (drafts, n_acc, bonus)
+
+                // Update confidence calibration & acceptance EMA
+                if !used_ng {
+                    ema_acc = 0.85 * ema_acc + 0.15 * ((1 + n_acc) as f32);
+                    let eval_n = (n_acc + 1).min(used_conf.len());
+                    for k in 0..eval_n {
+                        let hit = if k < n_acc { 1.0f32 } else { 0.0f32 };
+                        ema_cal_acc[k] = 0.90 * ema_cal_acc[k] + 0.10 * hit;
+                        ema_cal_conf[k] = 0.90 * ema_cal_conf[k] + 0.10 * used_conf[k].clamp(0.05, 0.99);
+                    }
+                }
+                if used_ng && n_acc >= 4 {
+                    copy_lock = 3;
+                } else if copy_lock > 0 {
+                    copy_lock -= 1;
+                }
+
+                (drafts, n_acc, bonus, used_ng)
             } else {
-                // 100% mathematically lossless Leviathan/Chen stochastic speculative decoding!
+                // 100% mathematically lossless Leviathan/Chen stochastic speculative decoding
+                // with cumulative-probability early stop!
                 let sl_ids = eng.shortlist_ids().to_vec();
                 let use_sl = params.use_shortlist && !sl_ids.is_empty();
                 let mut drafts: Vec<i32> = Vec::with_capacity(k_want as usize);
                 let mut q_dists: Vec<Vec<(i32, f32)>> = Vec::with_capacity(k_want as usize);
                 let mut cur_tok = last_tok;
+                let mut cum_p = 1.0f32;
 
                 for step in 0..k_want {
                     let (_arg, vlen, d_ms) = eng.mtp_draft_step(cur_tok, cur_pos - 1 + step, use_sl, false);
@@ -412,9 +552,14 @@ where
                     let id_map = if use_sl { Some(sl_ids.as_slice()) } else { None };
                     let qd = build_filtered_dist(logits, id_map, params.temperature, params.top_p, params.min_p);
                     let dt = sample_from_dist(&qd, &mut rng_state);
+                    let p_dt = lookup_prob(&qd, dt);
                     drafts.push(dt);
                     q_dists.push(qd);
                     cur_tok = dt;
+                    cum_p *= p_dt;
+                    if step >= 1 && cum_p < 0.18 {
+                        break;
+                    }
                 }
 
                 let k_eff = drafts.len();
@@ -459,15 +604,14 @@ where
                         sample_from_dist(&p_last, &mut rng_state)
                     }
                 };
-                (drafts, n_acc, bonus_tok)
+                (drafts, n_acc, bonus_tok, false)
             };
 
             let n_keep = (1 + n_acc_drafts) as u32;
-            eng.commit_and_seed_mtp(n_keep, &drafts[..n_acc_drafts], cur_pos);
-
+            let commit_pos = cur_pos;
             cur_pos += n_keep;
 
-            // Emit accepted draft tokens + bonus token
+            // Emit accepted draft tokens + bonus token FIRST so we know whether to pre-draft next step!
             let mut stop = false;
             for i in 0..n_acc_drafts {
                 let t = drafts[i];
@@ -479,17 +623,52 @@ where
                     break;
                 }
             }
+            if !stop {
+                generated.push(bonus_tok);
+                seq.push(bonus_tok);
+                stats.generated_tokens += 1;
+                last_tok = bonus_tok;
+                if params.use_ngram {
+                    ngram.ingest(&seq, seq.len().saturating_sub(n_acc_drafts + 3));
+                }
+                if bonus_tok == TOK_EOS || !on_token(bonus_tok) || generated.len() >= params.max_tokens as usize {
+                    stop = true;
+                }
+            }
+
+            let rem_after = (params.max_tokens as usize).saturating_sub(generated.len())
+                .min((eng.max_seq_len.saturating_sub(cur_pos + 1)) as usize);
+
+            // Fused 1-CB commit + MTP KV ingest + hidden seed + next GPU-chained draft!
+            if !stop && greedy && rem_after >= 2 && copy_lock == 0 {
+                let next_k: u32 = if ema_acc >= 4.2 {
+                    (base_k + 2).min(8)
+                } else if ema_acc >= 3.0 {
+                    (base_k + 1).min(7)
+                } else {
+                    base_k
+                };
+                let k_next = next_k.min((rem_after - 1) as u32).min(8);
+                let (nd, nc, d_ms) = eng.commit_and_draft_mtp(
+                    n_keep,
+                    &drafts[..n_acc_drafts],
+                    commit_pos,
+                    bonus_tok,
+                    k_next,
+                    params.use_shortlist,
+                );
+                stats.mtp_draft_ms += d_ms;
+                if d_ms > 0.2 && d_ms < 40.0 {
+                    ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * d_ms;
+                }
+                pending_mtp = Some((nd, nc));
+            } else {
+                eng.commit_and_seed_mtp(n_keep, &drafts[..n_acc_drafts], commit_pos);
+                let _ = used_ngram;
+                pending_mtp = None;
+            }
+
             if stop {
-                break;
-            }
-            generated.push(bonus_tok);
-            seq.push(bonus_tok);
-            stats.generated_tokens += 1;
-            last_tok = bonus_tok;
-            if params.use_ngram {
-                ngram.ingest(&seq, seq.len().saturating_sub(n_acc_drafts + 3));
-            }
-            if bonus_tok == TOK_EOS || !on_token(bonus_tok) {
                 break;
             }
         } else {

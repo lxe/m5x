@@ -51,12 +51,16 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_mtp: bool,
 
-    /// Disable truncated 65K draft vocabulary shortlist for MTP
+    /// Disable truncated draft vocabulary shortlist for MTP
     #[arg(long, default_value_t = false)]
     no_shortlist: bool,
 
-    /// Number of chained MTP draft tokens per verify step (1..5)
-    #[arg(long, default_value_t = 3)]
+    /// Truncated draft vocabulary shortlist size for MTP (default 65536; verified losslessly by full target head)
+    #[arg(long, default_value_t = 65536)]
+    shortlist_len: usize,
+
+    /// Maximum chained MTP draft horizon per verify step (1..8; adaptive optimizer trims automatically)
+    #[arg(long, default_value_t = 5)]
     mtp_steps: u32,
 
     /// Dense projection quantization: none (BF16 lossless), q8 (Q8_0 8.5bpw), qh4 (H32 Lloyd-Max 4.5bpw)
@@ -248,7 +252,7 @@ async fn main() {
         parse_dense_mode(&cli.quant_head)
     };
     let moe_quant = if cli.turbo && cli.moe_quant == "none" {
-        2
+        if model_cfg.raw.dim >= 4096 { 2 } else { 1 } // QH25 on Flash (422B), QH3 on Nano (95B)!
     } else {
         parse_moe_mode(&cli.moe_quant)
     };
@@ -261,7 +265,7 @@ async fn main() {
     };
 
     let shortlist = if !cli.no_mtp && !cli.no_shortlist {
-        Some(tok.build_draft_shortlist(65536))
+        Some(tok.build_draft_shortlist(cli.shortlist_len))
     } else {
         None
     };
@@ -388,7 +392,7 @@ async fn main() {
             let seq16: Vec<i32> = prompt_ids.iter().copied().cycle().take(16).collect();
             let mut logits_m1 = Vec::new();
             let mut logits_m4 = Vec::new();
-            let mut logits_m16 = Vec::new();
+            let logits_m16;
 
             // M=1 x 16
             engine.reset_state();

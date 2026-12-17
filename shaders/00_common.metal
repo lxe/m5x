@@ -697,3 +697,95 @@ kernel void logits_argmax(
         if (lane == 0u) { out_id[m] = best_i; out_val[m] = best_v; }
     }
 }
+
+
+// Copy a single BF16 row src[slot, D] -> dst[0, D] inside a compute encoder (zero Blit switch!)
+kernel void copy_bf16_row(
+    device const bfloat* src [[buffer(0)]],
+    device bfloat*       dst [[buffer(1)]],
+    constant uint2&      P   [[buffer(2)]], // x = D, y = slot
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint D = P.x;
+    device const bfloat* sp = src + ulong(P.y) * D;
+    for (uint d = tid * 8u; d < D; d += 2048u) {
+        *reinterpret_cast<device uint4*>(dst + d) = *reinterpret_cast<device const uint4*>(sp + d);
+    }
+}
+
+// Single-step GPU-chained argmax + exact online-softmax top-1 confidence + shortlist ID remap!
+// Writes mapped token directly into next_tok[0] so step s+1 runs in the SAME command buffer!
+kernel void reduce_tg_argmax_conf(
+    device const float* tg_vals       [[buffer(0)]],
+    device const int*   tg_idxs       [[buffer(1)]],
+    device const float* tg_lse        [[buffer(2)]],
+    device const int*   shortlist_ids [[buffer(3)]],
+    device int*         out_draft_ids [[buffer(4)]],
+    device float*       out_draft_conf[[buffer(5)]],
+    device int*         next_tok_buf  [[buffer(6)]],
+    constant uint4&     P             [[buffer(7)]], // x = n_tgs, y = use_shortlist, z = step_idx
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint n = P.x;
+    float bv = -1e30f;
+    int   bi = 0;
+    float bl = 0.0f;
+
+    for (uint i = tid; i < n; i += 256u) {
+        float v  = tg_vals[i];
+        int   ix = tg_idxs[i];
+        float lv = tg_lse[i];
+        if (v > bv) {
+            bl = bl * exp(bv - v) + lv;
+            bv = v;
+            bi = ix;
+        } else if (v == bv && ix < bi) {
+            bl += lv;
+            bi = ix;
+        } else if (v > -1e29f) {
+            bl += lv * exp(v - bv);
+        }
+    }
+
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(bv, off);
+        int   oi = simd_shuffle_down(bi, off);
+        float ol = simd_shuffle_down(bl, off);
+        if (ov > bv) {
+            bl = bl * exp(bv - ov) + ol;
+            bv = ov; bi = oi;
+        } else if (ov == bv && oi < bi) {
+            bl += ol; bi = oi;
+        } else if (ov > -1e29f) {
+            bl += ol * exp(ov - bv);
+        }
+    }
+
+    threadgroup float sv[8], sl[8];
+    threadgroup int   si[8];
+    if (lane == 0u) { sv[sg] = bv; si[sg] = bi; sl[sg] = bl; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float fv = sv[0], fl = sl[0];
+        int   fi = si[0];
+        for (uint j = 1u; j < 8u; ++j) {
+            float ov = sv[j], ol = sl[j];
+            int   oi = si[j];
+            if (ov > fv) {
+                fl = fl * exp(fv - ov) + ol;
+                fv = ov; fi = oi;
+            } else if (ov == fv && oi < fi) {
+                fl += ol; fi = oi;
+            } else if (ov > -1e29f) {
+                fl += ol * exp(ov - fv);
+            }
+        }
+        int mapped = (P.y != 0u) ? shortlist_ids[fi] : fi;
+        out_draft_ids[P.z]  = mapped;
+        out_draft_conf[P.z] = 1.0f / max(fl, 1.0f);
+        next_tok_buf[0]     = mapped;
+    }
+}

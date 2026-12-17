@@ -126,6 +126,21 @@ void m5x_commit_spec(M5xEngine* eng, uint32_t n_keep);
 // Uses saved final hidden states from the preceding target forward pass.
 void m5x_set_mtp_hidden_slot(M5xEngine* eng, uint32_t slot);
 
+// Single-CB fused ReplaySSM commit + MTP KV ingest + hidden seed + K-step GPU-chained draft!
+void m5x_commit_and_draft_mtp(
+    M5xEngine* eng,
+    uint32_t n_keep,
+    const int32_t* accepted_drafts,
+    uint32_t n_acc_drafts,
+    uint32_t cur_pos,
+    int32_t next_tok,
+    uint32_t k_steps,
+    bool use_shortlist,
+    int32_t* out_drafts,
+    float* out_conf,
+    double* gpu_ms_out
+);
+
 // Single-step MTP draft returning argmax (and writing full/shortlist FP32 logits to logits_buf[0] when !greedy_only)
 int32_t m5x_mtp_draft_step(
     M5xEngine* eng,
@@ -178,3 +193,4 @@ void m5x_get_last_profile(const M5xEngine* eng, M5xProfile* out);
 #ifdef __cplusplus
 }
 #endif
+

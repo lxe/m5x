@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Pure-Rust Tekken v15 BPE tokenizer, Mistral 5 chat encoder, and streaming
 //! `[THINK]` / `[TOOL_CALLS]` / `[ARGS]` parser.
 

@@ -98,7 +98,10 @@ namespace m5x {
     X(qh3_grouped_w1_relu2_nax_32) \
     X(qh3_grouped_w1_relu2_nax_16) \
     X(qh3_grouped_w2_nax_32) \
-    X(qh3_grouped_w2_nax_16)
+    X(qh3_grouped_w2_nax_16) \
+    X(copy_bf16_row) \
+    X(reduce_tg_argmax_conf) \
+    X(qh4_head_argmax_conf_m1)
 
 enum PsoId : uint32_t {
 #define X(name) PSO_##name,

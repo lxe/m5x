@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Dynamic Mistral 5 (NemoChonk Nano & Flash) `params.json` configuration parser.
 
 use serde::Deserialize;

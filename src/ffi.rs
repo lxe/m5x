@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Safe Rust wrapper around the bare-metal Apple M5 Ultra Metal 4.1 C++ engine.
 
 use std::ffi::CString;
@@ -111,6 +112,19 @@ unsafe extern "C" {
     ) -> i32;
     fn m5x_shortlist_len(eng: *const RawEngine) -> u32;
     fn m5x_shortlist_ids(eng: *const RawEngine) -> *const i32;
+    fn m5x_commit_and_draft_mtp(
+        eng: *mut RawEngine,
+        n_keep: u32,
+        accepted_drafts: *const i32,
+        n_acc_drafts: u32,
+        cur_pos: u32,
+        next_tok: i32,
+        k_steps: u32,
+        use_shortlist: bool,
+        out_drafts: *mut i32,
+        out_conf: *mut f32,
+        gpu_ms_out: *mut f64,
+    );
     fn m5x_commit_and_seed_mtp(
         eng: *mut RawEngine,
         n_keep: u32,
@@ -311,6 +325,37 @@ impl M5xEngine {
 
     pub fn set_mtp_hidden_slot(&mut self, slot: u32) {
         unsafe { m5x_set_mtp_hidden_slot(self.ptr, slot) }
+    }
+
+    pub fn commit_and_draft_mtp(
+        &mut self,
+        n_keep: u32,
+        accepted_drafts: &[i32],
+        cur_pos: u32,
+        next_tok: i32,
+        k_steps: u32,
+        use_shortlist: bool,
+    ) -> (Vec<i32>, Vec<f32>, f64) {
+        let k = k_steps as usize;
+        let mut drafts = vec![0i32; k];
+        let mut conf = vec![0.0f32; k];
+        let mut gpu_ms = 0.0f64;
+        unsafe {
+            m5x_commit_and_draft_mtp(
+                self.ptr,
+                n_keep,
+                if accepted_drafts.is_empty() { std::ptr::null() } else { accepted_drafts.as_ptr() },
+                accepted_drafts.len() as u32,
+                cur_pos,
+                next_tok,
+                k_steps,
+                use_shortlist,
+                drafts.as_mut_ptr(),
+                conf.as_mut_ptr(),
+                &mut gpu_ms,
+            );
+        }
+        (drafts, conf, gpu_ms)
     }
 
     pub fn commit_and_seed_mtp(&mut self, n_keep: u32, accepted_drafts: &[i32], cur_pos: u32) {

@@ -421,30 +421,45 @@ inline void q8_gemv_impl(
     constant GemmParams& P,
     uint lane, uint sg, uint tg
 ) {
-    const uint row = tg * 4u + sg;
-    if (row >= P.N) return;
+    const uint row0 = tg * 8u + sg * 2u;
+    if (row0 >= P.N) return;
+    const bool has1 = (row0 + 1u) < P.N;
     const uint K = P.K, Kb = K >> 5;
-    device const char* wp = W + ulong(row) * K;
-    device const half* sp = S + ulong(row) * Kb;
-    float acc[M_STATIC];
-    #pragma unroll
-    for (uint m = 0u; m < M_STATIC; ++m) acc[m] = 0.0f;
+    device const char* wp0 = W + ulong(row0) * K;
+    device const half* sp0 = S + ulong(row0) * Kb;
+    device const char* wp1 = has1 ? (wp0 + K)  : wp0;
+    device const half* sp1 = has1 ? (sp0 + Kb) : sp0;
 
-    // Each lane processes 4 contiguous elements -> 8 lanes per 32-element scale block!
-    for (uint k = lane * 4u; k < K; k += 128u) {
-        float sc = float(sp[k >> 5]);
-        char4 q = *reinterpret_cast<device const char4*>(wp + k);
-        float4 w = float4(q) * sc;
+    float acc0[M_STATIC], acc1[M_STATIC];
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    // 8 elems/lane -> 4 lanes per 32-elem block -> 256B coalesced per SG, 2 rows/SG!
+    for (uint k = lane * 8u; k < K; k += 256u) {
+        uint kb = k >> 5;
+        float sc0 = float(sp0[kb]);
+        float4 w0a = float4(*reinterpret_cast<device const char4*>(wp0 + k));
+        float4 w0b = float4(*reinterpret_cast<device const char4*>(wp0 + k + 4u));
+        float sc1 = float(sp1[kb]);
+        float4 w1a = float4(*reinterpret_cast<device const char4*>(wp1 + k));
+        float4 w1b = float4(*reinterpret_cast<device const char4*>(wp1 + k + 4u));
         #pragma unroll
         for (uint m = 0u; m < M_STATIC; ++m) {
-            float4 x = float4(*reinterpret_cast<device const bfloat4*>(X + ulong(m) * K + k));
-            acc[m] += dot(x, w);
+            device const bfloat* xp = X + ulong(m) * K + k;
+            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp));
+            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
+            acc0[m] += (dot(x0, w0a) + dot(x1, w0b)) * sc0;
+            acc1[m] += (dot(x0, w1a) + dot(x1, w1b)) * sc1;
         }
     }
     #pragma unroll
     for (uint m = 0u; m < M_STATIC; ++m) {
-        float s = simd_sum(acc[m]);
-        if (lane == 0u) Y[ulong(m) * P.N + row] = bfloat(s);
+        float s0 = simd_sum(acc0[m]);
+        float s1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            Y[ulong(m) * P.N + row0] = bfloat(s0);
+            if (has1) Y[ulong(m) * P.N + row0 + 1u] = bfloat(s1);
+        }
     }
 }
 
@@ -558,13 +573,16 @@ inline void q8_head_impl(
         #pragma unroll
         for (uint m = 0u; m < M_STATIC; ++m) acc[m] = 0.0f;
 
-        for (uint k = lane * 4u; k < K; k += 128u) {
+        for (uint k = lane * 8u; k < K; k += 256u) {
             float sc = float(sp[k >> 5]);
-            float4 w = float4(*reinterpret_cast<device const char4*>(wp + k)) * sc;
+            float4 wa = float4(*reinterpret_cast<device const char4*>(wp + k)) * sc;
+            float4 wb = float4(*reinterpret_cast<device const char4*>(wp + k + 4u)) * sc;
             #pragma unroll
             for (uint m = 0u; m < M_STATIC; ++m) {
-                float4 x = float4(*reinterpret_cast<device const bfloat4*>(X + ulong(m) * K + k));
-                acc[m] += dot(x, w);
+                device const bfloat* xp = X + ulong(m) * K + k;
+                float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp));
+                float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
+                acc[m] += dot(x0, wa) + dot(x1, wb);
             }
         }
         #pragma unroll

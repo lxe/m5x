@@ -170,7 +170,7 @@ kernel void moe_gate_select_and_dedup(
                 float s = all_s[m * topk + k];
                 bool ok = true;
                 // Keep all consensus experts (exp_cnt >= 2); only prune weak singleton tail (k >= 6)
-                if (P.swift_thresh > 0.0f && k >= 6u && exp_cnt[e] == 1u && s < P.swift_thresh * top0) {
+                if (P.swift_thresh > 0.0f && k >= 5u && exp_cnt[e] == 1u && s < P.swift_thresh * top0) {
                     ok = false;
                 }
                 keep[k] = ok;
@@ -300,12 +300,59 @@ kernel void mxfp4_moe_w2_reduce_m1(
 // ----------------------------------------------------------------------------
 // 4. M=2..12 Indirect Deduplicated MXFP4 MoE (reads each active expert ONCE!)
 // ----------------------------------------------------------------------------
+template<uint CNT>
+inline void mxfp4_w1_dedup_tile(
+    device const bfloat* X,
+    device const uchar* wp0, device const uchar* sp0,
+    device const uchar* wp1, device const uchar* sp1,
+    const DedupExp de, uint c0, bool has1, uint row0,
+    device bfloat* H_out, constant MoeParams& P, uint lane
+) {
+    const uint K = P.K;
+    float a0[CNT], a1[CNT];
+    uint  tids[CNT];
+    #pragma unroll
+    for (uint c = 0u; c < CNT; ++c) { a0[c] = 0.0f; a1[c] = 0.0f; tids[c] = de.tok_ids[c0 + c]; }
+
+    for (uint k = lane * 8u; k < K; k += 256u) {
+        uint kb = k >> 5, ko = k >> 1;
+        float sc0 = decode_e8m0(sp0[kb]);
+        uint u0 = *reinterpret_cast<device const uint*>(wp0 + ko);
+        float4 w0a = fp4x4_f(u0) * sc0;
+        float4 w0b = fp4x4_f(u0 >> 16) * sc0;
+
+        float sc1 = decode_e8m0(sp1[kb]);
+        uint u1 = *reinterpret_cast<device const uint*>(wp1 + ko);
+        float4 w1a = fp4x4_f(u1) * sc1;
+        float4 w1b = fp4x4_f(u1 >> 16) * sc1;
+
+        #pragma unroll
+        for (uint c = 0u; c < CNT; ++c) {
+            device const bfloat* xp = X + ulong(tids[c]) * K + k;
+            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp));
+            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
+            a0[c] += dot(x0, w0a) + dot(x1, w0b);
+            a1[c] += dot(x0, w1a) + dot(x1, w1b);
+        }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < CNT; ++c) {
+        float s0 = simd_sum(a0[c]);
+        float s1 = simd_sum(a1[c]);
+        if (lane == 0u) {
+            uint pid = de.pair_ids[c0 + c];
+            H_out[ulong(pid) * P.N + row0] = bfloat(clamped_relu2_f(s0, P.clamp_scale, P.inv_clamp_scale));
+            if (has1) H_out[ulong(pid) * P.N + row0 + 1u] = bfloat(clamped_relu2_f(s1, P.clamp_scale, P.inv_clamp_scale));
+        }
+    }
+}
+
 kernel void mxfp4_moe_w1_relu2_dedup(
-    device const bfloat*   X     [[buffer(0)]], // [M, K=latent]
-    device const uchar*    W1    [[buffer(1)]], // [E, N=E_h, K/2]
-    device const uchar*    S1    [[buffer(2)]], // [E, N=E_h, K/32]
+    device const bfloat*   X     [[buffer(0)]],
+    device const uchar*    W1    [[buffer(1)]],
+    device const uchar*    S1    [[buffer(2)]],
     device const DedupExp* dedup [[buffer(3)]],
-    device bfloat*         H_out [[buffer(4)]], // [M*topk, N=E_h]
+    device bfloat*         H_out [[buffer(4)]],
     constant MoeParams&    P     [[buffer(5)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -322,8 +369,35 @@ kernel void mxfp4_moe_w1_relu2_dedup(
     device const uchar* wp1 = has1 ? (wp0 + K2) : wp0;
     device const uchar* sp1 = has1 ? (sp0 + Kb) : sp0;
 
-    float acc0[12], acc1[12];
-    for (uint c = 0u; c < cnt; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
+    if (cnt == 1u)      mxfp4_w1_dedup_tile<1>(X, wp0, sp0, wp1, sp1, de, 0u, has1, row0, H_out, P, lane);
+    else if (cnt == 2u) mxfp4_w1_dedup_tile<2>(X, wp0, sp0, wp1, sp1, de, 0u, has1, row0, H_out, P, lane);
+    else if (cnt == 3u) mxfp4_w1_dedup_tile<3>(X, wp0, sp0, wp1, sp1, de, 0u, has1, row0, H_out, P, lane);
+    else if (cnt == 4u) mxfp4_w1_dedup_tile<4>(X, wp0, sp0, wp1, sp1, de, 0u, has1, row0, H_out, P, lane);
+    else if (cnt == 5u) mxfp4_w1_dedup_tile<5>(X, wp0, sp0, wp1, sp1, de, 0u, has1, row0, H_out, P, lane);
+    else if (cnt == 6u) mxfp4_w1_dedup_tile<6>(X, wp0, sp0, wp1, sp1, de, 0u, has1, row0, H_out, P, lane);
+    else {
+        uint c0 = 0u;
+        while (c0 + 4u <= cnt) { mxfp4_w1_dedup_tile<4>(X, wp0, sp0, wp1, sp1, de, c0, has1, row0, H_out, P, lane); c0 += 4u; }
+        uint rem = cnt - c0;
+        if (rem == 3u)      mxfp4_w1_dedup_tile<3>(X, wp0, sp0, wp1, sp1, de, c0, has1, row0, H_out, P, lane);
+        else if (rem == 2u) mxfp4_w1_dedup_tile<2>(X, wp0, sp0, wp1, sp1, de, c0, has1, row0, H_out, P, lane);
+        else if (rem == 1u) mxfp4_w1_dedup_tile<1>(X, wp0, sp0, wp1, sp1, de, c0, has1, row0, H_out, P, lane);
+    }
+}
+
+template<uint CNT>
+inline void mxfp4_w2_dedup_tile(
+    device const bfloat* H_in,
+    device const uchar* wp0, device const uchar* sp0,
+    device const uchar* wp1, device const uchar* sp1,
+    const DedupExp de, uint c0, bool has1, uint row0,
+    device bfloat* Y_pair, constant MoeParams& P, uint lane
+) {
+    const uint K = P.K;
+    float a0[CNT], a1[CNT];
+    uint  pids[CNT];
+    #pragma unroll
+    for (uint c = 0u; c < CNT; ++c) { a0[c] = 0.0f; a1[c] = 0.0f; pids[c] = de.pair_ids[c0 + c]; }
 
     for (uint k = lane * 8u; k < K; k += 256u) {
         uint kb = k >> 5, ko = k >> 1;
@@ -337,63 +411,62 @@ kernel void mxfp4_moe_w1_relu2_dedup(
         float4 w1a = fp4x4_f(u1) * sc1;
         float4 w1b = fp4x4_f(u1 >> 16) * sc1;
 
-        for (uint c = 0u; c < cnt; ++c) {
-            device const bfloat* xp = X + ulong(de.tok_ids[c]) * K + k;
-            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp));
-            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
-            acc0[c] += dot(x0, w0a) + dot(x1, w0b);
-            acc1[c] += dot(x0, w1a) + dot(x1, w1b);
+        #pragma unroll
+        for (uint c = 0u; c < CNT; ++c) {
+            device const bfloat* hp = H_in + ulong(pids[c]) * K + k;
+            float4 h0 = float4(*reinterpret_cast<device const bfloat4*>(hp));
+            float4 h1 = float4(*reinterpret_cast<device const bfloat4*>(hp + 4u));
+            a0[c] += dot(h0, w0a) + dot(h1, w0b);
+            a1[c] += dot(h0, w1a) + dot(h1, w1b);
         }
     }
-    for (uint c = 0u; c < cnt; ++c) {
-        float s0 = simd_sum(acc0[c]);
-        float s1 = simd_sum(acc1[c]);
+    #pragma unroll
+    for (uint c = 0u; c < CNT; ++c) {
+        float rw = de.weights[c0 + c];
+        float s0 = simd_sum(a0[c]) * rw;
+        float s1 = simd_sum(a1[c]) * rw;
         if (lane == 0u) {
-            H_out[ulong(de.pair_ids[c]) * P.N + row0] = bfloat(clamped_relu2_f(s0, P.clamp_scale, P.inv_clamp_scale));
-            if (has1) H_out[ulong(de.pair_ids[c]) * P.N + row0 + 1u] = bfloat(clamped_relu2_f(s1, P.clamp_scale, P.inv_clamp_scale));
+            Y_pair[ulong(pids[c]) * P.N + row0] = bfloat(s0);
+            if (has1) Y_pair[ulong(pids[c]) * P.N + row0 + 1u] = bfloat(s1);
         }
     }
 }
 
 kernel void mxfp4_moe_w2_dedup(
-    device const bfloat*   H_in  [[buffer(0)]], // [M*topk, K=E_h]
-    device const uchar*    W2    [[buffer(1)]], // [E, N=latent, K/2]
-    device const uchar*    S2    [[buffer(2)]], // [E, N=latent, K/32]
+    device const bfloat*   H_in  [[buffer(0)]],
+    device const uchar*    W2    [[buffer(1)]],
+    device const uchar*    S2    [[buffer(2)]],
     device const DedupExp* dedup [[buffer(3)]],
-    device bfloat*         Y_pair[[buffer(4)]], // [M*topk, N=latent] (weighted!)
+    device bfloat*         Y_pair[[buffer(4)]],
     constant MoeParams&    P     [[buffer(5)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
-    uint2 tg  [[threadgroup_position_in_grid]] // x = N/4, y = uniq_idx
+    uint2 tg  [[threadgroup_position_in_grid]] // x = N/8, y = uniq_idx
 ) {
-    const uint row = tg.x * 4u + sg;
-    if (row >= P.N) return;
+    const uint row0 = tg.x * 8u + sg * 2u;
+    if (row0 >= P.N) return;
+    const bool has1 = (row0 + 1u) < P.N;
     const DedupExp de = dedup[tg.y];
     const uint cnt = de.count;
     const uint K = P.K, K2 = K >> 1, Kb = K >> 5;
-    device const uchar* wp = W2 + (ulong(de.exp_id) * P.N + row) * K2;
-    device const uchar* sp = S2 + (ulong(de.exp_id) * P.N + row) * Kb;
+    device const uchar* wp0 = W2 + (ulong(de.exp_id) * P.N + row0) * K2;
+    device const uchar* sp0 = S2 + (ulong(de.exp_id) * P.N + row0) * Kb;
+    device const uchar* wp1 = has1 ? (wp0 + K2) : wp0;
+    device const uchar* sp1 = has1 ? (sp0 + Kb) : sp0;
 
-    float acc[12];
-    for (uint c = 0u; c < cnt; ++c) acc[c] = 0.0f;
-
-    for (uint k = lane * 8u; k < K; k += 256u) {
-        float sc = decode_e8m0(sp[k >> 5]);
-        uint u = *reinterpret_cast<device const uint*>(wp + (k >> 1));
-        float4 wa = fp4x4_f(u) * sc;
-        float4 wb = fp4x4_f(u >> 16) * sc;
-        for (uint c = 0u; c < cnt; ++c) {
-            device const bfloat* hp = H_in + ulong(de.pair_ids[c]) * K + k;
-            float4 h0 = float4(*reinterpret_cast<device const bfloat4*>(hp));
-            float4 h1 = float4(*reinterpret_cast<device const bfloat4*>(hp + 4u));
-            acc[c] += dot(h0, wa) + dot(h1, wb);
-        }
-    }
-    for (uint c = 0u; c < cnt; ++c) {
-        float s = simd_sum(acc[c]) * de.weights[c];
-        if (lane == 0u) {
-            Y_pair[ulong(de.pair_ids[c]) * P.N + row] = bfloat(s);
-        }
+    if (cnt == 1u)      mxfp4_w2_dedup_tile<1>(H_in, wp0, sp0, wp1, sp1, de, 0u, has1, row0, Y_pair, P, lane);
+    else if (cnt == 2u) mxfp4_w2_dedup_tile<2>(H_in, wp0, sp0, wp1, sp1, de, 0u, has1, row0, Y_pair, P, lane);
+    else if (cnt == 3u) mxfp4_w2_dedup_tile<3>(H_in, wp0, sp0, wp1, sp1, de, 0u, has1, row0, Y_pair, P, lane);
+    else if (cnt == 4u) mxfp4_w2_dedup_tile<4>(H_in, wp0, sp0, wp1, sp1, de, 0u, has1, row0, Y_pair, P, lane);
+    else if (cnt == 5u) mxfp4_w2_dedup_tile<5>(H_in, wp0, sp0, wp1, sp1, de, 0u, has1, row0, Y_pair, P, lane);
+    else if (cnt == 6u) mxfp4_w2_dedup_tile<6>(H_in, wp0, sp0, wp1, sp1, de, 0u, has1, row0, Y_pair, P, lane);
+    else {
+        uint c0 = 0u;
+        while (c0 + 4u <= cnt) { mxfp4_w2_dedup_tile<4>(H_in, wp0, sp0, wp1, sp1, de, c0, has1, row0, Y_pair, P, lane); c0 += 4u; }
+        uint rem = cnt - c0;
+        if (rem == 3u)      mxfp4_w2_dedup_tile<3>(H_in, wp0, sp0, wp1, sp1, de, c0, has1, row0, Y_pair, P, lane);
+        else if (rem == 2u) mxfp4_w2_dedup_tile<2>(H_in, wp0, sp0, wp1, sp1, de, c0, has1, row0, Y_pair, P, lane);
+        else if (rem == 1u) mxfp4_w2_dedup_tile<1>(H_in, wp0, sp0, wp1, sp1, de, c0, has1, row0, Y_pair, P, lane);
     }
 }
 
