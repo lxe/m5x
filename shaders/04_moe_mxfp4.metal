@@ -158,45 +158,98 @@ kernel void moe_gate_select_and_dedup(
         }
     }
 
-    // Step 2: Optional Verify-Consensus Singleton-Tail Swift Pruning + Unique Dedup (lane 0)
+    // Step 2: SafeHighK (anchor m=0 exact Top-10; drafts m>=1 top-safe_draft_k + FREE union reuse!)
+    //         OR Verify-Consensus Singleton-Tail Swift Pruning + Unique Dedup (lane 0)
     if (lane == 0u) {
         uint n_uniq = 0u;
-        for (uint m = 0u; m < M; ++m) {
-            float top0 = all_s[m * topk];
-            bool keep[10];
-            float denom = 0.0f;
-            for (uint k = 0u; k < topk; ++k) {
-                uint e = all_e[m * topk + k];
-                float s = all_s[m * topk + k];
-                bool ok = true;
-                // Keep all consensus experts (exp_cnt >= 2); only prune weak singleton tail (k >= 6)
-                if (P.swift_thresh > 0.0f && k >= 5u && exp_cnt[e] == 1u && s < P.swift_thresh * top0) {
-                    ok = false;
+        if (P.safe_draft_k > 0u) {
+            // Phase 2a: Commit anchor m=0 exact Top-10 + drafts m>=1 top-k (or distance-decaying if >=100) into batch union!
+            const bool tree_b3 = (P.safe_draft_k >= 200u);
+            const uint sk_eff  = tree_b3 ? (P.safe_draft_k - 100u) : P.safe_draft_k;
+            const bool decay_mode = (sk_eff >= 100u);
+            const uint dk = min(decay_mode ? (sk_eff - 100u) : sk_eff, topk);
+            for (uint m = 0u; m < M; ++m) {
+                uint req = topk;
+                if (m > 0u) {
+                    if (decay_mode) {
+                        uint depth = (tree_b3 && m == 3u) ? 1u : m;
+                        uint drop = min(depth - 1u, 2u);
+                        req = (dk > drop) ? (dk - drop) : 1u;
+                    } else {
+                        req = dk;
+                    }
                 }
-                keep[k] = ok;
-                if (ok) denom += s;
+                for (uint k = 0u; k < req; ++k) {
+                    uint e = all_e[m * topk + k];
+                    if (exp_slot[e] == 0xFFFFFFFFu) {
+                        uint slot = n_uniq++;
+                        exp_slot[e] = slot;
+                        dedup[slot].exp_id = e;
+                        dedup[slot].count = 0u;
+                    }
+                }
             }
-            float inv_d = (denom > 1e-20f) ? (P.route_scale / denom) : 0.0f;
-            for (uint k = 0u; k < topk; ++k) {
-                uint pid = m * topk + k;
-                if (!keep[k]) {
-                    pair_active[pid] = 0u;
-                    continue;
+            // Phase 2b: Include EVERY expert in each token's Top-10 that is already in the batch union FOR FREE!
+            for (uint m = 0u; m < M; ++m) {
+                float denom = 0.0f;
+                for (uint k = 0u; k < topk; ++k) {
+                    uint e = all_e[m * topk + k];
+                    if (exp_slot[e] != 0xFFFFFFFFu) denom += all_s[m * topk + k];
                 }
-                pair_active[pid] = 1u;
-                uint e = all_e[pid];
-                float w = all_s[pid] * inv_d;
-                uint slot = exp_slot[e];
-                if (slot == 0xFFFFFFFFu) {
-                    slot = n_uniq++;
-                    exp_slot[e] = slot;
-                    dedup[slot].exp_id = e;
-                    dedup[slot].count = 0u;
+                float inv_d = (denom > 1e-20f) ? (P.route_scale / denom) : 0.0f;
+                for (uint k = 0u; k < topk; ++k) {
+                    uint pid = m * topk + k;
+                    uint e = all_e[pid];
+                    uint slot = exp_slot[e];
+                    if (slot == 0xFFFFFFFFu) {
+                        pair_active[pid] = 0u;
+                        continue;
+                    }
+                    pair_active[pid] = 1u;
+                    uint c = dedup[slot].count++;
+                    dedup[slot].tok_ids[c]  = m;
+                    dedup[slot].weights[c]  = all_s[pid] * inv_d;
+                    dedup[slot].pair_ids[c] = pid;
                 }
-                uint c = dedup[slot].count++;
-                dedup[slot].tok_ids[c]  = m;
-                dedup[slot].weights[c]  = w;
-                dedup[slot].pair_ids[c] = pid;
+            }
+        } else {
+            for (uint m = 0u; m < M; ++m) {
+                float top0 = all_s[m * topk];
+                bool keep[10];
+                float denom = 0.0f;
+                for (uint k = 0u; k < topk; ++k) {
+                    uint e = all_e[m * topk + k];
+                    float s = all_s[m * topk + k];
+                    bool ok = true;
+                    // Keep all consensus experts (exp_cnt >= 2); only prune weak singleton tail (k >= 6)
+                    if (P.swift_thresh > 0.0f && k >= 5u && exp_cnt[e] == 1u && s < P.swift_thresh * top0) {
+                        ok = false;
+                    }
+                    keep[k] = ok;
+                    if (ok) denom += s;
+                }
+                float inv_d = (denom > 1e-20f) ? (P.route_scale / denom) : 0.0f;
+                for (uint k = 0u; k < topk; ++k) {
+                    uint pid = m * topk + k;
+                    if (!keep[k]) {
+                        pair_active[pid] = 0u;
+                        continue;
+                    }
+                    pair_active[pid] = 1u;
+                    uint e = all_e[pid];
+                    float w = all_s[pid] * inv_d;
+                    uint slot = exp_slot[e];
+                    if (slot == 0xFFFFFFFFu) {
+                        slot = n_uniq++;
+                        exp_slot[e] = slot;
+                        dedup[slot].exp_id = e;
+                        dedup[slot].count = 0u;
+                    }
+                    uint c = dedup[slot].count++;
+                    dedup[slot].tok_ids[c]  = m;
+                    dedup[slot].weights[c]  = w;
+                    dedup[slot].pair_ids[c] = pid;
+                }
             }
         }
         ind_w1[0] = grid_x.x; ind_w1[1] = n_uniq; ind_w1[2] = 1u;

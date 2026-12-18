@@ -97,7 +97,13 @@ struct MoeGateParams {
     float route_scale;
     float swift_thresh;
     uint bias_on_logits; // 1=Flash ("logit"), 0=Nano ("score")
-    uint pad;
+    uint safe_draft_k;   // 0=off (use swift_thresh); >0=SafeHighK (anchor m=0 exact Top-10, drafts m>=1 top-k + free union reuse)
+};
+
+struct GdpFusedParams {
+    uint M, H, num_hh, q_dim, k_dim, v_dim, C_conv, row_stride;
+    float q_scale, lb, norm_eps;
+    uint has_lb, is_spec_verify, h32_out, pad0, pad1;
 };
 
 struct MoeParams {
@@ -765,64 +771,74 @@ kernel void reduce_tg_argmax_conf(
         return;
     }
     const uint n = P.x;
-    float bv = -1e30f;
-    int   bi = 0;
+    float bv = -1e30f, bv2 = -1e30f;
+    int   bi = 0,      bi2 = 0;
     float bl = 0.0f;
 
     for (uint i = tid; i < n; i += 256u) {
         float v  = tg_vals[i];
         int   ix = tg_idxs[i];
         float lv = tg_lse[i];
-        if (v > bv) {
-            bl = bl * exp(bv - v) + lv;
+        if (v > bv || (v == bv && ix < bi)) {
+            if (bv > bv2) { bv2 = bv; bi2 = bi; }
+            bl = (v > bv) ? (bl * exp(bv - v) + lv) : (bl + lv);
             bv = v;
             bi = ix;
-        } else if (v == bv && ix < bi) {
-            bl += lv;
-            bi = ix;
-        } else if (v > -1e29f) {
-            bl += lv * exp(v - bv);
+        } else {
+            if (v > bv2 || (v == bv2 && ix < bi2)) { bv2 = v; bi2 = ix; }
+            if (v > -1e29f) bl += lv * exp(v - bv);
         }
     }
 
     for (uint off = 16u; off > 0u; off >>= 1) {
-        float ov = simd_shuffle_down(bv, off);
-        int   oi = simd_shuffle_down(bi, off);
-        float ol = simd_shuffle_down(bl, off);
-        if (ov > bv) {
-            bl = bl * exp(bv - ov) + ol;
+        float ov  = simd_shuffle_down(bv,  off);
+        int   oi  = simd_shuffle_down(bi,  off);
+        float ov2 = simd_shuffle_down(bv2, off);
+        int   oi2 = simd_shuffle_down(bi2, off);
+        float ol  = simd_shuffle_down(bl,  off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            float old_bv = bv; int old_bi = bi;
+            bl = (ov > bv) ? (bl * exp(bv - ov) + ol) : (bl + ol);
             bv = ov; bi = oi;
-        } else if (ov == bv && oi < bi) {
-            bl += ol; bi = oi;
-        } else if (ov > -1e29f) {
-            bl += ol * exp(ov - bv);
+            if (old_bv > ov2 || (old_bv == ov2 && old_bi < oi2)) { bv2 = old_bv; bi2 = old_bi; }
+            else { bv2 = ov2; bi2 = oi2; }
+        } else {
+            if (ov > bv2 || (ov == bv2 && oi < bi2)) { bv2 = ov; bi2 = oi; }
+            if (ov > -1e29f) bl += ol * exp(ov - bv);
         }
     }
 
-    threadgroup float sv[8], sl[8];
-    threadgroup int   si[8];
-    if (lane == 0u) { sv[sg] = bv; si[sg] = bi; sl[sg] = bl; }
+    threadgroup float sv[8], sv2[8], sl[8];
+    threadgroup int   si[8], si2[8];
+    if (lane == 0u) { sv[sg] = bv; si[sg] = bi; sv2[sg] = bv2; si2[sg] = bi2; sl[sg] = bl; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        float fv = sv[0], fl = sl[0];
-        int   fi = si[0];
+        float fv = sv[0], fv2 = sv2[0], fl = sl[0];
+        int   fi = si[0], fi2 = si2[0];
         for (uint j = 1u; j < 8u; ++j) {
-            float ov = sv[j], ol = sl[j];
-            int   oi = si[j];
-            if (ov > fv) {
-                fl = fl * exp(fv - ov) + ol;
+            float ov = sv[j], ov2 = sv2[j], ol = sl[j];
+            int   oi = si[j], oi2 = si2[j];
+            if (ov > fv || (ov == fv && oi < fi)) {
+                float old_fv = fv; int old_fi = fi;
+                fl = (ov > fv) ? (fl * exp(fv - ov) + ol) : (fl + ol);
                 fv = ov; fi = oi;
-            } else if (ov == fv && oi < fi) {
-                fl += ol; fi = oi;
-            } else if (ov > -1e29f) {
-                fl += ol * exp(ov - fv);
+                if (old_fv > ov2 || (old_fv == ov2 && old_fi < oi2)) { fv2 = old_fv; fi2 = old_fi; }
+                else { fv2 = ov2; fi2 = oi2; }
+            } else {
+                if (ov > fv2 || (ov == fv2 && oi < fi2)) { fv2 = ov; fi2 = oi; }
+                if (ov > -1e29f) fl += ol * exp(ov - fv);
             }
         }
         int mapped = (P.y != 0u) ? shortlist_ids[fi] : fi;
         float conf = 1.0f / max(fl, 1.0f);
         out_draft_ids[P.z]  = mapped;
         out_draft_conf[P.z] = conf;
+        if (P.z == 0u) {
+            int mapped2 = (fv2 > -1e29f) ? ((P.y != 0u) ? shortlist_ids[fi2] : fi2) : -1;
+            out_draft_ids[12]  = mapped2;
+            out_draft_conf[12] = (fv2 > -1e29f) ? (fv - fv2) : 100.0f;
+        }
         next_tok_buf[0]     = mapped;
         float prev_cum = (P.z == 0u) ? 1.0f : as_type<float>(mtp_state[4]);
         float cum = prev_cum * conf;

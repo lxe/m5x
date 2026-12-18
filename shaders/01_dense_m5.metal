@@ -498,6 +498,71 @@ DEF_Q8_GEMV(5)  DEF_Q8_GEMV(6)  DEF_Q8_GEMV(7)  DEF_Q8_GEMV(8)
 DEF_Q8_GEMV(9)  DEF_Q8_GEMV(10) DEF_Q8_GEMV(11) DEF_Q8_GEMV(12)
 #undef DEF_Q8_GEMV
 
+// Fused Q8_0 GEMV + clamped_relu2 epilogue (eliminates 40-52 barriers & DRAM round-trips!)
+template<uint M_STATIC>
+inline void q8_gemv_relu2_impl(
+    device const bfloat* X,
+    device const char*   W,
+    device const half*   S,
+    device bfloat*       Y,
+    constant GemmParams& P,
+    constant float2&     clamp_p,
+    uint lane, uint sg, uint tg
+) {
+    const uint row0 = tg * 8u + sg * 2u;
+    if (row0 >= P.N) return;
+    const bool has1 = (row0 + 1u) < P.N;
+    const uint K = P.K, Kb = K >> 5;
+    device const char* wp0 = W + ulong(row0) * K;
+    device const half* sp0 = S + ulong(row0) * Kb;
+    device const char* wp1 = has1 ? (wp0 + K)  : wp0;
+    device const half* sp1 = has1 ? (sp0 + Kb) : sp0;
+
+    float acc0[M_STATIC], acc1[M_STATIC];
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    for (uint k = lane * 8u; k < K; k += 256u) {
+        uint kb = k >> 5;
+        float sc0 = float(sp0[kb]);
+        float4 w0a = float4(*reinterpret_cast<device const char4*>(wp0 + k));
+        float4 w0b = float4(*reinterpret_cast<device const char4*>(wp0 + k + 4u));
+        float sc1 = float(sp1[kb]);
+        float4 w1a = float4(*reinterpret_cast<device const char4*>(wp1 + k));
+        float4 w1b = float4(*reinterpret_cast<device const char4*>(wp1 + k + 4u));
+        #pragma unroll
+        for (uint m = 0u; m < M_STATIC; ++m) {
+            device const bfloat* xp = X + ulong(m) * K + k;
+            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp));
+            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
+            acc0[m] += (dot(x0, w0a) + dot(x1, w0b)) * sc0;
+            acc1[m] += (dot(x0, w1a) + dot(x1, w1b)) * sc1;
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < M_STATIC; ++m) {
+        float s0 = simd_sum(acc0[m]);
+        float s1 = simd_sum(acc1[m]);
+        if (lane == 0u) {
+            Y[ulong(m) * P.N + row0] = bfloat(clamped_relu2_f(float(bfloat(s0)), clamp_p.x, clamp_p.y));
+            if (has1) Y[ulong(m) * P.N + row0 + 1u] = bfloat(clamped_relu2_f(float(bfloat(s1)), clamp_p.x, clamp_p.y));
+        }
+    }
+}
+
+#define DEF_Q8_GEMV_RELU2(MVAL) \
+kernel void q8_gemv_relu2_m##MVAL( \
+    device const bfloat* X [[buffer(0)]], device const char* W [[buffer(1)]], \
+    device const half*   S [[buffer(2)]], device bfloat*     Y [[buffer(3)]], \
+    constant GemmParams& P [[buffer(4)]], constant float2&   clamp_p [[buffer(5)]], \
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]] \
+) { q8_gemv_relu2_impl<MVAL>(X, W, S, Y, P, clamp_p, lane, sg, tg); }
+
+DEF_Q8_GEMV_RELU2(1)  DEF_Q8_GEMV_RELU2(2)  DEF_Q8_GEMV_RELU2(3)  DEF_Q8_GEMV_RELU2(4)
+DEF_Q8_GEMV_RELU2(5)  DEF_Q8_GEMV_RELU2(6)  DEF_Q8_GEMV_RELU2(7)  DEF_Q8_GEMV_RELU2(8)
+DEF_Q8_GEMV_RELU2(9)  DEF_Q8_GEMV_RELU2(10) DEF_Q8_GEMV_RELU2(11) DEF_Q8_GEMV_RELU2(12)
+#undef DEF_Q8_GEMV_RELU2
+
 kernel void q8_gemm_prefill_nax_64x128(
     device const bfloat* X [[buffer(0)]],
     device const char*   W [[buffer(1)]],

@@ -281,6 +281,80 @@ DEF_QH4_GEMV(5)  DEF_QH4_GEMV(6)  DEF_QH4_GEMV(7)  DEF_QH4_GEMV(8)
 DEF_QH4_GEMV(9)  DEF_QH4_GEMV(10) DEF_QH4_GEMV(11) DEF_QH4_GEMV(12)
 #undef DEF_QH4_GEMV
 
+template<uint M_STATIC>
+inline void qh4_gemv_relu2_h32_impl(
+    device const bfloat* X_h, device const uchar* W, device const half* S,
+    device bfloat* Y_plain, device bfloat* Y_h32,
+    constant GemmParams& P, constant float2& clamp_p, threadgroup float* y_s,
+    uint lane, uint sg, uint tg
+) {
+    const uint row_base = tg * 32u;
+    if (row_base >= P.N) return;
+    const uint K = P.K, K2 = K >> 1, Kb = K >> 5;
+    #pragma unroll
+    for (uint rp = 0u; rp < 4u; ++rp) {
+        const uint r_loc = sg * 8u + rp * 2u;
+        const uint row0 = row_base + r_loc;
+        const bool has0 = row0 < P.N;
+        const bool has1 = (row0 + 1u) < P.N;
+        device const uchar* wp0 = W + ulong(has0 ? row0 : 0u) * K2;
+        device const half*  sp0 = S + ulong(has0 ? row0 : 0u) * Kb;
+        device const uchar* wp1 = has1 ? (wp0 + K2) : wp0;
+        device const half*  sp1 = has1 ? (sp0 + Kb) : sp0;
+        float acc0[M_STATIC], acc1[M_STATIC];
+        #pragma unroll
+        for (uint m = 0u; m < M_STATIC; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+        for (uint k = lane * 8u; k < K; k += 256u) {
+            uint kb = k >> 5, ko = k >> 1;
+            float sc0 = float(sp0[kb]);
+            uint u0 = *reinterpret_cast<device const uint*>(wp0 + ko);
+            float4 w0a = decode_q4g_4(ushort(u0)), w0b = decode_q4g_4(ushort(u0 >> 16));
+            float sc1 = float(sp1[kb]);
+            uint u1 = *reinterpret_cast<device const uint*>(wp1 + ko);
+            float4 w1a = decode_q4g_4(ushort(u1)), w1b = decode_q4g_4(ushort(u1 >> 16));
+            #pragma unroll
+            for (uint m = 0u; m < M_STATIC; ++m) {
+                device const bfloat* xp = X_h + ulong(m) * K + k;
+                float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp));
+                float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
+                acc0[m] += (dot(x0, w0a) + dot(x1, w0b)) * sc0;
+                acc1[m] += (dot(x0, w1a) + dot(x1, w1b)) * sc1;
+            }
+        }
+        #pragma unroll
+        for (uint m = 0u; m < M_STATIC; ++m) {
+            float s0 = simd_sum(acc0[m]), s1 = simd_sum(acc1[m]);
+            if (lane == 0u) {
+                y_s[m * 32u + r_loc + 0u] = has0 ? float(bfloat(clamped_relu2_f(float(bfloat(s0)), clamp_p.x, clamp_p.y))) : 0.0f;
+                y_s[m * 32u + r_loc + 1u] = has1 ? float(bfloat(clamped_relu2_f(float(bfloat(s1)), clamp_p.x, clamp_p.y))) : 0.0f;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g_row = row_base + lane;
+    if (g_row < P.N) {
+        for (uint m = sg; m < M_STATIC; m += 4u) {
+            float v = y_s[m * 32u + lane];
+            Y_plain[ulong(m) * P.N + g_row] = bfloat(v);
+            if (P.pad != 0u) Y_h32[ulong(m) * P.N + g_row] = bfloat(fwht32_lane1(v, lane));
+        }
+    }
+}
+
+#define DEF_QH4_GEMV_RELU2(MVAL) \
+kernel void qh4_gemv_relu2_h32_m##MVAL( \
+    device const bfloat* X [[buffer(0)]], device const uchar* W [[buffer(1)]], \
+    device const half*   S [[buffer(2)]], device bfloat*      Y_plain [[buffer(3)]], \
+    device bfloat*       Y_h32 [[buffer(4)]], constant GemmParams& P [[buffer(5)]], \
+    constant float2&     clamp_p [[buffer(6)]], \
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint tg [[threadgroup_position_in_grid]] \
+) { threadgroup float y_s[MVAL * 32u]; qh4_gemv_relu2_h32_impl<MVAL>(X, W, S, Y_plain, Y_h32, P, clamp_p, y_s, lane, sg, tg); }
+
+DEF_QH4_GEMV_RELU2(1)  DEF_QH4_GEMV_RELU2(2)  DEF_QH4_GEMV_RELU2(3)  DEF_QH4_GEMV_RELU2(4)
+DEF_QH4_GEMV_RELU2(5)  DEF_QH4_GEMV_RELU2(6)  DEF_QH4_GEMV_RELU2(7)  DEF_QH4_GEMV_RELU2(8)
+DEF_QH4_GEMV_RELU2(9)  DEF_QH4_GEMV_RELU2(10) DEF_QH4_GEMV_RELU2(11) DEF_QH4_GEMV_RELU2(12)
+#undef DEF_QH4_GEMV_RELU2
+
 kernel void qh4_gemm_prefill_nax_64x128(
     device const bfloat* X_h [[buffer(0)]],
     device const uchar*  W   [[buffer(1)]],

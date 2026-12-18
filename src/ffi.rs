@@ -59,6 +59,7 @@ struct RawConfig {
     head_quant_mode: u32,
     moe_quant_mode: u32,
     swift_thresh: f32,
+    safe_draft_k: u32,
     kv_int8: bool,
     enable_profile: bool,
     shortlist_ids: *const i32,
@@ -144,6 +145,9 @@ unsafe extern "C" {
         out_conf: *mut f32,
         gpu_ms_out: *mut f64,
     );
+    fn m5x_set_tree_mode(eng: *mut RawEngine, tree_b_slot: u32);
+    fn m5x_set_next_commit_branch_b(eng: *mut RawEngine, branch_b: bool);
+    fn m5x_last_draft_runner_up(eng: *const RawEngine, out_margin: *mut f32) -> i32;
     fn m5x_set_gpu_sampler(eng: *mut RawEngine, temperature: f32, min_p: f32, seed: u64);
     fn m5x_sample_logits(
         eng: *mut RawEngine,
@@ -180,12 +184,14 @@ pub struct EngineOptions {
     pub head_quant_mode: u32,
     pub moe_quant_mode: u32,
     pub swift_thresh: f32,
+    pub safe_draft_k: u32,
     pub kv_int8: bool,
     pub enable_profile: bool,
 }
 
 pub struct M5xEngine {
     ptr: *mut RawEngine,
+    pub dim: u32,
     pub max_seq_len: u32,
     pub max_chunk: u32,
     pub vocab_size: usize,
@@ -268,6 +274,7 @@ impl M5xEngine {
             head_quant_mode: opts.head_quant_mode,
             moe_quant_mode: opts.moe_quant_mode,
             swift_thresh: opts.swift_thresh,
+            safe_draft_k: opts.safe_draft_k,
             kv_int8: opts.kv_int8,
             enable_profile: opts.enable_profile,
             shortlist_ids: sl_ptr,
@@ -280,6 +287,7 @@ impl M5xEngine {
         }
         Ok(Self {
             ptr,
+            dim: model_cfg.raw.dim,
             max_seq_len: opts.max_seq_len,
             max_chunk: opts.max_chunk,
             vocab_size: model_cfg.raw.vocab_size as usize,
@@ -437,6 +445,20 @@ impl M5xEngine {
             );
         }
         (drafts, conf, gpu_ms)
+    }
+
+    pub fn set_tree_mode(&mut self, tree_b_slot: u32) {
+        unsafe { m5x_set_tree_mode(self.ptr, tree_b_slot) }
+    }
+
+    pub fn set_next_commit_branch_b(&mut self, branch_b: bool) {
+        unsafe { m5x_set_next_commit_branch_b(self.ptr, branch_b) }
+    }
+
+    pub fn last_draft_runner_up(&self) -> (i32, f32) {
+        let mut margin = 100.0f32;
+        let id = unsafe { m5x_last_draft_runner_up(self.ptr, &mut margin) };
+        (id, margin)
     }
 
     pub fn set_gpu_sampler(&mut self, temperature: f32, min_p: f32, seed: u64) {

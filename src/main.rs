@@ -1,6 +1,7 @@
 //! m5x — Bare-metal Rust + Metal 4.1 NAX inference engine for Mistral 5
 //! (NemoChonk Nano 95B-A7B & Flash 422B-A24B) on Apple M5 Ultra.
 
+mod burst;
 mod config;
 mod ffi;
 mod generate;
@@ -79,17 +80,25 @@ struct Cli {
     #[arg(long, default_value_t = 0.0)]
     swift_k: f32,
 
+    /// Asymmetric draft MoE routing (0=off; 1..10=SafeHighK(10/k); 100+k=distance-decaying SafeHighK, 100% exact Top-10 anchor)
+    #[arg(long, default_value_t = 0)]
+    safe_draft_k: u32,
+
     /// Fast near-lossless preset: --quant-dense qh4 (native MXFP4 MoE)
     #[arg(long, default_value_t = false)]
     fast: bool,
 
-    /// Max-throughput Flash preset: --quant-dense qh4 --moe-quant qh3 --swift-k 0.90
+    /// Max-throughput preset: --quant-dense qh4 --moe-quant qh3/qh25 --safe-draft-k 104(Nano)/103(Flash)
     #[arg(long, default_value_t = false)]
     turbo: bool,
 
     /// Quantize DSA & MTP KV + indexer caches to per-token symmetric INT8 (2x smaller KV/snapshots, faster long-context BW)
     #[arg(long, default_value_t = false)]
     kv_int8: bool,
+
+    /// Disable Burst Speculative Editing (M<=128 NAX burst verify, warm forward-cursor re-locking, numeric progression)
+    #[arg(long, default_value_t = false)]
+    no_burst_edit: bool,
 
     #[command(subcommand)]
     cmd: Command,
@@ -260,10 +269,15 @@ async fn main() {
     } else {
         parse_moe_mode(&cli.moe_quant)
     };
+    let safe_draft_k = if cli.safe_draft_k > 0 {
+        cli.safe_draft_k
+    } else if cli.turbo && cli.swift_k <= 0.0 {
+        if model_cfg.raw.dim >= 4096 { 103 } else { 104 }
+    } else {
+        0
+    };
     let swift_thresh = if cli.swift_k > 0.0 {
         cli.swift_k
-    } else if cli.turbo {
-        0.90
     } else {
         0.0
     };
@@ -282,6 +296,7 @@ async fn main() {
         head_quant_mode: head_quant,
         moe_quant_mode: moe_quant,
         swift_thresh,
+        safe_draft_k,
         kv_int8: cli.kv_int8,
         enable_profile: false,
     };
@@ -308,6 +323,7 @@ async fn main() {
                 default_mtp: !cli.no_mtp,
                 default_shortlist: !cli.no_shortlist,
                 default_mtp_steps: cli.mtp_steps,
+                default_burst_edit: !cli.no_burst_edit,
                 webui_dir,
                 telemetry: Mutex::new(LiveTelemetry { state: "idle".into(), ..Default::default() }),
                 req_counter: std::sync::atomic::AtomicU64::new(0),
@@ -337,9 +353,11 @@ async fn main() {
                 use_mtp: !cli.no_mtp,
                 use_shortlist: !cli.no_shortlist,
                 use_ngram: true,
+                burst_edit: !cli.no_burst_edit,
                 use_prefix_cache: false,
                 mtp_steps: cli.mtp_steps,
                 shadow_views: build_shadow_views(&tok, &prompt_ids),
+                ..Default::default()
             };
             let mut parser = MistralStreamParser::new();
             let mut in_think = false;
@@ -372,7 +390,7 @@ async fn main() {
             );
             if in_think { print!("\x1b[0m"); }
             println!(
-                "\n\n--- m5x stats: prompt={} ({:.1} ms, {:.0} t/s) | gen={} ({:.1} ms, {:.1} t/s, {:.2} tok/step, ngram={}) | pinned={:.2} GiB ---",
+                "\n\n--- m5x stats: prompt={} ({:.1} ms, {:.0} t/s) | gen={} ({:.1} ms, {:.1} t/s, {:.2} tok/step, ngram={}, burst={}({}/{})) | pinned={:.2} GiB ---",
                 stats.prompt_tokens,
                 stats.prefill_ms,
                 stats.prefill_tok_s(),
@@ -381,6 +399,9 @@ async fn main() {
                 stats.decode_tok_s(),
                 stats.avg_tokens_per_step(),
                 stats.ngram_hits,
+                stats.burst_steps,
+                stats.burst_accepted,
+                stats.burst_drafted,
                 engine.pinned_gib()
             );
         }

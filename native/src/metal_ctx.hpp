@@ -120,7 +120,14 @@ namespace m5x {
     X(dsa_kv_write_i8) \
     X(dsa_idx_k_norm_write_i8) \
     X(dsa_idx_score_multi_i8) \
-    X(dsa_attn_splitkv_i8)
+    X(dsa_attn_splitkv_i8) \
+    X(q8_gemv_relu2_m1) X(q8_gemv_relu2_m2) X(q8_gemv_relu2_m3) X(q8_gemv_relu2_m4) \
+    X(q8_gemv_relu2_m5) X(q8_gemv_relu2_m6) X(q8_gemv_relu2_m7) X(q8_gemv_relu2_m8) \
+    X(q8_gemv_relu2_m9) X(q8_gemv_relu2_m10) X(q8_gemv_relu2_m11) X(q8_gemv_relu2_m12) \
+    X(qh4_gemv_relu2_h32_m1) X(qh4_gemv_relu2_h32_m2) X(qh4_gemv_relu2_h32_m3) X(qh4_gemv_relu2_h32_m4) \
+    X(qh4_gemv_relu2_h32_m5) X(qh4_gemv_relu2_h32_m6) X(qh4_gemv_relu2_h32_m7) X(qh4_gemv_relu2_h32_m8) \
+    X(qh4_gemv_relu2_h32_m9) X(qh4_gemv_relu2_h32_m10) X(qh4_gemv_relu2_h32_m11) X(qh4_gemv_relu2_h32_m12) \
+    X(gdp_fused_core_decode)
 
 enum PsoId : uint32_t {
 #define X(name) PSO_##name,
@@ -290,7 +297,8 @@ public:
 
     id<MTLBuffer> alloc_shared(size_t bytes) {
         size_t aligned = (std::max<size_t>(bytes, 16) + 255ULL) & ~255ULL;
-        id<MTLBuffer> b = [device newBufferWithLength:aligned options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [device newBufferWithLength:aligned
+                                              options:MTLResourceStorageModeShared];
         resident_bufs.push_back(b);
         return b;
     }
@@ -298,14 +306,15 @@ public:
     id<MTLBuffer> alloc_private_ro(size_t bytes) {
         size_t aligned = (std::max<size_t>(bytes, 16) + 255ULL) & ~255ULL;
         id<MTLBuffer> b = [device newBufferWithLength:aligned
-                                              options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+                                              options:MTLResourceStorageModePrivate];
         resident_bufs.push_back(b);
         return b;
     }
 
     id<MTLBuffer> alloc_private_rw(size_t bytes) {
         size_t aligned = (std::max<size_t>(bytes, 16) + 255ULL) & ~255ULL;
-        id<MTLBuffer> b = [device newBufferWithLength:aligned options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b = [device newBufferWithLength:aligned
+                                              options:MTLResourceStorageModePrivate];
         resident_bufs.push_back(b);
         return b;
     }

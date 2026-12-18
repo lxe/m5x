@@ -292,6 +292,7 @@ kernel void dsa_attn_splitkv(
     for (uint ki = k_beg; ki < k_end; ++ki) {
         int pos = P.use_sparse ? idx_row[ki] : int(ki);
         if (pos < 0 || uint(pos) > q_pos) continue;
+        if (P.pad0 == 3u && m == 3u && (uint(pos) == P.start_pos + 1u || uint(pos) == P.start_pos + 2u)) continue;
 
         device const bfloat* kp = k_cache + ulong(pos) * 256u + d0;
         float4 k0 = float4(*reinterpret_cast<device const bfloat4*>(kp + 0u));
@@ -389,7 +390,7 @@ kernel void dsa_idx_score_multi(
 
     for (uint m = 0u; m < P.M; ++m) {
         const uint q_pos = P.start_pos + m;
-        if (t > q_pos) {
+        if (t > q_pos || ((P.is_prefill & 2u) != 0u && m == 3u && (t == P.start_pos + 1u || t == P.start_pos + 2u))) {
             if (lane == 0u) scores_out[ulong(m) * P.seq_len + t] = -1e30f;
             continue;
         }
@@ -660,7 +661,7 @@ kernel void dsa_idx_score_multi_i8(
 
     for (uint m = 0u; m < P.M; ++m) {
         const uint q_pos = P.start_pos + m;
-        if (t > q_pos) {
+        if (t > q_pos || ((P.is_prefill & 2u) != 0u && m == 3u && (t == P.start_pos + 1u || t == P.start_pos + 2u))) {
             if (lane == 0u) scores_out[ulong(m) * P.seq_len + t] = -1e30f;
             continue;
         }
@@ -716,6 +717,7 @@ kernel void dsa_attn_splitkv_i8(
     for (uint ki = k_beg; ki < k_end; ++ki) {
         int pos = P.use_sparse ? idx_row[ki] : int(ki);
         if (pos < 0 || uint(pos) > q_pos) continue;
+        if (P.pad0 == 3u && m == 3u && (uint(pos) == P.start_pos + 1u || uint(pos) == P.start_pos + 2u)) continue;
 
         device const char* kp = k_cache + ulong(pos) * 256u + d0;
         float4 k0 = float4(*reinterpret_cast<device const char4*>(kp + 0u));

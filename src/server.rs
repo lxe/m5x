@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::burst::{BURST_SENTINEL, json_escape_shadow};
 use crate::ffi::M5xEngine;
 use crate::generate::{GenParams, build_shadow_views, run_generation_with_ready};
 use crate::tekken::{
@@ -45,6 +46,7 @@ pub struct ServerState {
     pub default_mtp: bool,
     pub default_shortlist: bool,
     pub default_mtp_steps: u32,
+    pub default_burst_edit: bool,
     pub webui_dir: Option<PathBuf>,
     pub telemetry: Mutex<LiveTelemetry>,
     pub req_counter: std::sync::atomic::AtomicU64,
@@ -163,6 +165,59 @@ struct OpenAiChatReq {
     seed: Option<i64>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    /// OpenAI Predicted Outputs (`{"type": "content", "content": "..."}`, array of parts, or string).
+    #[serde(default)]
+    prediction: Option<Value>,
+    /// Per-request Burst Speculative Editing override.
+    #[serde(default)]
+    burst_edit: Option<bool>,
+}
+
+fn parse_openai_prediction(pred: Option<&Value>, tok: &TekkenTokenizer) -> (Vec<i32>, Vec<i32>) {
+    let Some(val) = pred else { return (Vec::new(), Vec::new()); };
+    let mut texts: Vec<String> = Vec::new();
+    fn collect_text(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            Value::Array(arr) => { for item in arr { collect_text(item, out); } }
+            Value::Object(map) => {
+                if let Some(c) = map.get("content") { collect_text(c, out); }
+                else if let Some(t) = map.get("text") { collect_text(t, out); }
+            }
+            _ => {}
+        }
+    }
+    collect_text(val, &mut texts);
+    if texts.is_empty() { return (Vec::new(), Vec::new()); }
+    let mut raw_out: Vec<i32> = Vec::new();
+    let mut esc_out: Vec<i32> = Vec::new();
+    const MAX_PRED: usize = 32_768;
+    for t in &texts {
+        let ids = tok.encode_text(t);
+        if ids.is_empty() { continue; }
+        if !raw_out.is_empty() {
+            if raw_out.len() + 1 >= MAX_PRED { break; }
+            raw_out.push(BURST_SENTINEL);
+        }
+        let room = MAX_PRED.saturating_sub(raw_out.len());
+        if room == 0 { break; }
+        raw_out.extend_from_slice(&ids[..ids.len().min(room)]);
+
+        if t.len() >= 16 {
+            let esc = json_escape_shadow(t);
+            if esc != *t {
+                let eids = tok.encode_text(&esc);
+                if !eids.is_empty() {
+                    if !esc_out.is_empty() && esc_out.len() + 1 < MAX_PRED {
+                        esc_out.push(BURST_SENTINEL);
+                    }
+                    let eroom = MAX_PRED.saturating_sub(esc_out.len());
+                    esc_out.extend_from_slice(&eids[..eids.len().min(eroom)]);
+                }
+            }
+        }
+    }
+    (raw_out, esc_out)
 }
 
 fn parse_openai_messages(raw: &[Value]) -> Vec<ChatMessage> {
@@ -342,10 +397,13 @@ fn spawn_generation_stream(
             "predicted_ms": stats.decode_ms,
             "predicted_per_token_ms": if stats.generated_tokens > 0 { stats.decode_ms / stats.generated_tokens as f64 } else { 0.0 },
             "predicted_per_second": stats.decode_tok_s(),
+            "burst_steps": stats.burst_steps,
+            "burst_drafted": stats.burst_drafted,
+            "burst_accepted": stats.burst_accepted,
         });
 
         eprintln!(
-            "[req {}] prompt={} (cached={}) {:.1}ms ({:.0} t/s) | gen={} {:.1}ms ({:.1} t/s, {:.2} tok/step, ngram={})",
+            "[req {}] prompt={} (cached={}) {:.1}ms ({:.0} t/s) | gen={} {:.1}ms ({:.1} t/s, {:.2} tok/step, ngram={}, burst={}({}/{}))",
             req_id,
             stats.prompt_tokens,
             stats.cached_tokens,
@@ -355,7 +413,10 @@ fn spawn_generation_stream(
             stats.decode_ms,
             stats.decode_tok_s(),
             stats.avg_tokens_per_step(),
-            stats.ngram_hits
+            stats.ngram_hits,
+            stats.burst_steps,
+            stats.burst_accepted,
+            stats.burst_drafted
         );
 
         let _ = tx.send(GenEvent::Done {
@@ -378,6 +439,8 @@ async fn chat_completions_handler(
     let prompt_ids = encode_chat_v15(&st.tokenizer, &msgs, req.tools.as_deref(), effort);
     let max_tokens = resolve_max_tokens(req.max_completion_tokens, req.max_tokens, req.n_predict, prompt_ids.len(), st.ctx_limit);
 
+    let (prediction, prediction_esc) = parse_openai_prediction(req.prediction.as_ref(), &st.tokenizer);
+    let burst_edit = req.burst_edit.unwrap_or(st.default_burst_edit || !prediction.is_empty());
     let params = GenParams {
         max_tokens,
         temperature: req.temperature.unwrap_or(1.0),
@@ -387,9 +450,12 @@ async fn chat_completions_handler(
         use_mtp: st.default_mtp,
         use_shortlist: st.default_shortlist,
         use_ngram: true,
+        burst_edit,
         use_prefix_cache: true,
         mtp_steps: st.default_mtp_steps,
-        shadow_views: Vec::new(),
+        prediction,
+        prediction_esc,
+        ..Default::default()
     };
 
     let req_id = st.next_req_id("chatcmpl");
@@ -538,6 +604,10 @@ struct ResponsesReq {
     min_p: Option<f32>,
     #[serde(default)]
     reasoning: Option<Value>,
+    #[serde(default)]
+    prediction: Option<Value>,
+    #[serde(default)]
+    burst_edit: Option<bool>,
 }
 
 async fn responses_handler(
@@ -558,6 +628,8 @@ async fn responses_handler(
     let prompt_ids = encode_chat_v15(&st.tokenizer, &msgs, req.tools.as_deref(), effort);
     let max_tokens = resolve_max_tokens(req.max_output_tokens, None, None, prompt_ids.len(), st.ctx_limit);
 
+    let (prediction, prediction_esc) = parse_openai_prediction(req.prediction.as_ref(), &st.tokenizer);
+    let burst_edit = req.burst_edit.unwrap_or(st.default_burst_edit || !prediction.is_empty());
     let params = GenParams {
         max_tokens,
         temperature: req.temperature.unwrap_or(1.0),
@@ -567,9 +639,12 @@ async fn responses_handler(
         use_mtp: st.default_mtp,
         use_shortlist: st.default_shortlist,
         use_ngram: true,
+        burst_edit,
         use_prefix_cache: true,
         mtp_steps: st.default_mtp_steps,
-        shadow_views: Vec::new(),
+        prediction,
+        prediction_esc,
+        ..Default::default()
     };
 
     let req_id = st.next_req_id("resp");
@@ -660,6 +735,8 @@ struct AnthropicReq {
     thinking: Option<Value>,
     #[serde(default)]
     output_config: Option<Value>,
+    #[serde(default)]
+    burst_edit: Option<bool>,
 }
 
 async fn anthropic_messages_handler(
@@ -740,6 +817,7 @@ async fn anthropic_messages_handler(
     let prompt_ids = encode_chat_v15(&st.tokenizer, &msgs, openai_tools.as_deref(), effort);
     let max_tokens = resolve_max_tokens(req.max_tokens, None, None, prompt_ids.len(), st.ctx_limit);
 
+    let burst_edit = req.burst_edit.unwrap_or(st.default_burst_edit);
     let params = GenParams {
         max_tokens,
         temperature: req.temperature.unwrap_or(1.0),
@@ -749,9 +827,10 @@ async fn anthropic_messages_handler(
         use_mtp: st.default_mtp,
         use_shortlist: st.default_shortlist,
         use_ngram: true,
+        burst_edit,
         use_prefix_cache: true,
         mtp_steps: st.default_mtp_steps,
-        shadow_views: Vec::new(),
+        ..Default::default()
     };
 
     let req_id = st.next_req_id("msg");

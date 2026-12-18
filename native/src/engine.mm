@@ -26,7 +26,8 @@ struct GdpONormParams   { uint32_t M, H, V_dim; float eps; uint32_t h32_out, pad
 struct DsaKvParams      { uint32_t M, q_dim, kv_dim, start_pos; };
 struct DsaIdxParams     { uint32_t M, H, D, seq_len, start_pos, topk; float weight_scale; uint32_t is_prefill; };
 struct DsaAttnParams    { uint32_t M, H, D, seq_len, start_pos, topk, use_sparse, n_splits; float scale; uint32_t h32_out, pad0, pad1; };
-struct MoeGateParams    { uint32_t M, E, K, topk; float route_scale, swift_thresh; uint32_t bias_on_logits, pad; };
+struct MoeGateParams    { uint32_t M, E, K, topk; float route_scale, swift_thresh; uint32_t bias_on_logits, safe_draft_k; };
+struct GdpFusedParams   { uint32_t M, H, num_hh, q_dim, k_dim, v_dim, C_conv, row_stride; float q_scale, lb, norm_eps; uint32_t has_lb, is_spec_verify, h32_out, pad0, pad1; };
 struct MoeParams        { uint32_t M, N, K, topk, num_pairs; float clamp_scale, inv_clamp_scale; uint32_t pad; };
 struct MoeReduceParams  { uint32_t M, D, topk; float eps; uint32_t h32_out, pad; };
 struct GatherParams     { uint32_t V_short, K; };
@@ -393,9 +394,13 @@ struct M5xEngine {
     float    swift_thresh = 0.0f;
     bool     kv_int8 = false;
     bool     use_nax_dsa = true;
+    bool     use_gdp_mega = true;
+    uint32_t safe_draft_k = 0u;
+    uint32_t next_tree_b_slot = 0u;
+    bool     next_commit_branch_b = false;
     bool     enable_profile = false;
     uint32_t n_gdp_layers = 0, n_dsa_layers = 0;
-    uint32_t max_spec_M = 32;
+    uint32_t max_spec_M = 128;
 
     // Weights
     id<MTLBuffer> tok_embeddings = nil;
@@ -555,6 +560,59 @@ struct M5xEngine {
         }
     }
 
+    bool can_fuse_w1_relu2(const m5x::DenseWeight& w1, uint32_t w2_mode, uint32_t M) const {
+        if (M > 12u) return false;
+        if (w1.mode == 1u && w2_mode != 2u) return true; // Q8_0: 8 rows/TG, always wins!
+        if (w1.mode == 2u && w1.N >= 8192u) return true; // QH4: 32 rows/TG, zero tail-wave on N>=8192!
+        return false;
+    }
+
+    void dispatch_dense_relu2(
+        id<MTLComputeCommandEncoder> enc,
+        const m5x::DenseWeight& w1,
+        uint32_t w2_mode,
+        id<MTLBuffer> x_plain, id<MTLBuffer> x_h32,
+        id<MTLBuffer> mid_plain, id<MTLBuffer> mid_h32,
+        uint32_t M
+    ) {
+        if (M <= 12u && w1.mode == 2u && w1.N >= 8192u) {
+            m5x::GemmParams gp{M, w1.N, w1.K, (w2_mode == 2u) ? 1u : 0u};
+            float cp[2] = {relu2_clamp, 1.0f / relu2_clamp};
+            mtl.set_pso(enc, m5x::PsoId(m5x::PSO_qh4_gemv_relu2_h32_m1 + (M - 1u)));
+            mtl.set_buf(enc, x_h32, 0, 0);
+            mtl.set_buf(enc, w1.w, 0, 1);
+            mtl.set_buf(enc, w1.s, 0, 2);
+            mtl.set_buf(enc, mid_plain, 0, 3);
+            mtl.set_buf(enc, mid_h32, 0, 4);
+            mtl.set_bytes(enc, &gp, sizeof(gp), 5);
+            mtl.set_bytes(enc, cp, sizeof(cp), 6);
+            mtl.disp_tg(enc, MTLSizeMake((w1.N + 31u) / 32u, 1, 1), MTLSizeMake(128, 1, 1));
+            return;
+        }
+        if (M <= 12u && w1.mode == 1u && w2_mode != 2u) {
+            m5x::GemmParams gp{M, w1.N, w1.K, 0u};
+            float cp[2] = {relu2_clamp, 1.0f / relu2_clamp};
+            mtl.set_pso(enc, m5x::PsoId(m5x::PSO_q8_gemv_relu2_m1 + (M - 1u)));
+            mtl.set_buf(enc, x_plain, 0, 0);
+            mtl.set_buf(enc, w1.w, 0, 1);
+            mtl.set_buf(enc, w1.s, 0, 2);
+            mtl.set_buf(enc, mid_plain, 0, 3);
+            mtl.set_bytes(enc, &gp, sizeof(gp), 4);
+            mtl.set_bytes(enc, cp, sizeof(cp), 5);
+            mtl.disp_tg(enc, MTLSizeMake((w1.N + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+            return;
+        }
+        dispatch_dense(enc, w1, x_plain, x_h32, mid_plain, M);
+        mtl.barrier(enc);
+        uint32_t numel = M * w1.N;
+        m5x::ClampRelu2Params cp{numel, relu2_clamp, 1.0f / relu2_clamp, (w2_mode == 2u) ? 1u : 0u};
+        mtl.set_pso(enc, m5x::PSO_clamped_relu2_bf16);
+        mtl.set_buf(enc, mid_plain, 0, 0);
+        mtl.set_buf(enc, mid_h32, 0, 1);
+        mtl.set_bytes(enc, &cp, sizeof(cp), 2);
+        mtl.disp_tg(enc, MTLSizeMake((numel + 511u) / 512u, 1, 1), MTLSizeMake(128, 1, 1));
+    }
+
     // Helper: dispatch BF16 -> BF16 (for small unquantized projections like decay_beta, idx_wk_w)
     void dispatch_bf16_small(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, uint32_t N, uint32_t K,
                              id<MTLBuffer> x, id<MTLBuffer> y, uint32_t M) {
@@ -598,7 +656,8 @@ struct M5xEngine {
         m5x::MoeGateParams mgp{
             M, moe_E, D, moe_topk, moe_routed_scale,
             allow_swift ? swift_thresh : 0.0f,
-            moe_bias_on_logits ? 1u : 0u, 0u
+            moe_bias_on_logits ? 1u : 0u,
+            (allow_swift && M >= 2u) ? ((safe_draft_k >= 100u && next_tree_b_slot == 3u) ? (safe_draft_k + 100u) : safe_draft_k) : 0u
         };
         if (M == 1u) {
             mtl.set_pso(enc, m5x::PSO_moe_gate_select_topk);
@@ -693,7 +752,8 @@ struct M5xEngine {
             mtl.set_buf(enc, moe_pair_w, 0, 4);
             mtl.set_buf(enc, moe_z_out, 0, 5);
             mtl.set_bytes(enc, &mp2, sizeof(mp2), 6);
-            mtl.disp_tg(enc, MTLSizeMake(moe_latent, 1, 1), MTLSizeMake(128, 1, 1));
+            uint32_t w2_gx = moe_latent;
+            mtl.disp_tg(enc, MTLSizeMake(w2_gx, 1, 1), MTLSizeMake(128, 1, 1));
         } else {
             if (moe.moe_mode == 0u) {
                 mtl.set_pso(enc, m5x::PSO_mxfp4_moe_w2_dedup);
@@ -844,8 +904,9 @@ struct M5xEngine {
             const uint32_t score_batch = 32u;
             for (uint32_t m0 = 0; m0 < M; m0 += score_batch) {
                 uint32_t mc = std::min(score_batch, M - m0);
+                uint32_t idx_flags = (M > 12u ? 1u : 0u) | ((next_tree_b_slot == 3u && m0 == 0u) ? 2u : 0u);
                 m5x::DsaIdxParams bip{mc, dsa_idx_H, dsa_idx_D, seq_len, start_pos + m0, dsa_topk,
-                                      1.0f / std::sqrt(float(dsa_idx_D * dsa_idx_H)), M > 12u ? 1u : 0u};
+                                      1.0f / std::sqrt(float(dsa_idx_D * dsa_idx_H)), idx_flags};
                 if (kv_int8) {
                     mtl.set_pso(enc, m5x::PSO_dsa_idx_score_multi_i8);
                     mtl.set_buf(enc, idx_q_buf, size_t(m0) * dsa_idx_H * dsa_idx_D * 2u, 0);
@@ -887,7 +948,7 @@ struct M5xEngine {
             M, n_heads, head_dim, seq_len, start_pos, eff_topk,
             need_sparse ? 1u : 0u, n_splits,
             1.0f / std::sqrt(float(head_dim)),
-            (wo.mode == 2) ? 1u : 0u, 0u, 0u
+            (wo.mode == 2) ? 1u : 0u, next_tree_b_slot, 0u
         };
         if (!kv_int8 && use_nax_dsa && M >= 13u) {
             mtl.set_pso(enc, m5x::PSO_dsa_attn_nax_prefill);
@@ -1012,7 +1073,8 @@ struct M5xEngine {
         m5x::MoeGateParams mgp{
             M, moe_E, D, moe_topk, moe_routed_scale,
             allow_swift ? swift_thresh : 0.0f,
-            moe_bias_on_logits ? 1u : 0u, 0u
+            moe_bias_on_logits ? 1u : 0u,
+            (allow_swift && M >= 2u) ? ((safe_draft_k >= 100u && next_tree_b_slot == 3u) ? (safe_draft_k + 100u) : safe_draft_k) : 0u
         };
         m5x::MoeParams mp1{M, moe_H, moe_latent, moe_topk, num_pairs, relu2_clamp, 1.0f / relu2_clamp, 0u};
         m5x::MoeParams mp2{M, moe_latent, moe_H, moe_topk, num_pairs, relu2_clamp, 1.0f / relu2_clamp, 0u};
@@ -1270,7 +1332,7 @@ struct M5xEngine {
         const size_t x_off = size_t(h_row_offset) * D * 2u;
         const size_t id_off = size_t(out_slot_offset) * sizeof(int32_t);
         const size_t val_off = size_t(out_slot_offset) * sizeof(float);
-        const size_t log_off = size_t(out_slot_offset) * head.N * sizeof(float);
+        const size_t log_off = greedy_only ? 0u : size_t(out_slot_offset) * head.N * sizeof(float);
         const bool use_gpu_gumbel = greedy_only && gumbel_active;
 
         if (greedy_only && !use_gpu_gumbel) {
@@ -1457,6 +1519,10 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     {
         const char* no_nax = std::getenv("M5X_NO_NAX_DSA");
         eng->use_nax_dsa = !(no_nax && no_nax[0] == '1');
+        const char* no_gdp = std::getenv("M5X_NO_GDP_MEGA");
+        eng->use_gdp_mega = !(no_gdp && no_gdp[0] == '1');
+        const char* sdk = std::getenv("M5X_SAFE_DRAFT_K");
+        eng->safe_draft_k = sdk ? uint32_t(std::atoi(sdk)) : cfg->safe_draft_k;
     }
     eng->enable_profile = cfg->enable_profile;
 
@@ -1470,8 +1536,8 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     const char* dq_str = (eng->dense_quant == 0) ? "BF16(lossless)" : (eng->dense_quant == 1) ? "Q8_0" : "QH4";
     const char* hq_str = (eng->head_quant == 0)  ? "BF16(lossless)" : (eng->head_quant == 1)  ? "Q8_0" : "QH4";
     const char* mq_str = (eng->moe_quant == 0)   ? "MXFP4(lossless)": (eng->moe_quant == 1)   ? "QH3"  : "QH25";
-    std::fprintf(stderr, "[m5x] Loading D=%u blocks=%u | dense=%s head=%s moe=%s kv=%s swift=%.2f ctx=%u\n",
-                 eng->D, cfg->n_blocks, dq_str, hq_str, mq_str, eng->kv_int8 ? "INT8" : "BF16", eng->swift_thresh, eng->max_seq);
+    std::fprintf(stderr, "[m5x] Loading D=%u blocks=%u | dense=%s head=%s moe=%s kv=%s swift=%.2f safeK=%u ctx=%u\n",
+                 eng->D, cfg->n_blocks, dq_str, hq_str, mq_str, eng->kv_int8 ? "INT8" : "BF16", eng->swift_thresh, eng->safe_draft_k, eng->max_seq);
 
     // 1. Embeddings, Wide Readout, Final Norm, LM Head
     eng->tok_embeddings = m5x::load_buf_ro(eng->mtl, eng->repo, "tok_embeddings.weight");
@@ -1778,12 +1844,14 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->logits_buf     = eng->mtl.alloc_shared(32ULL * eng->V * sizeof(float));
     eng->tg_vals_buf    = eng->mtl.alloc_private_rw(12ULL * max_head_tgs * sizeof(float));
     eng->tg_idxs_buf    = eng->mtl.alloc_private_rw(12ULL * max_head_tgs * sizeof(int32_t));
-    eng->argmax_id_buf  = eng->mtl.alloc_shared(32u * sizeof(int32_t));
-    eng->argmax_val_buf = eng->mtl.alloc_shared(32u * sizeof(float));
+    eng->argmax_id_buf  = eng->mtl.alloc_shared(size_t(eng->max_spec_M) * sizeof(int32_t));
+    eng->argmax_val_buf = eng->mtl.alloc_shared(size_t(eng->max_spec_M) * sizeof(float));
     eng->tg_lse_buf     = eng->mtl.alloc_private_rw(((eng->V + 15u) / 16u) * sizeof(float));
     eng->mtp_chain_tok  = eng->mtl.alloc_shared(16u * sizeof(int32_t));
     eng->draft_ids_buf  = eng->mtl.alloc_shared(16u * sizeof(int32_t));
     eng->draft_conf_buf = eng->mtl.alloc_shared(16u * sizeof(float));
+    ((int32_t*)[eng->draft_ids_buf contents])[12] = -1;
+    ((float*)[eng->draft_conf_buf contents])[12] = 100.0f;
     eng->mtp_state_buf  = eng->mtl.alloc_shared(16u * sizeof(uint32_t));
     eng->q80p_xsum_buf  = eng->mtl.alloc_private_rw(12ULL * (eng->D / 32u) * sizeof(float));
     eng->q80p_xabs_buf  = eng->mtl.alloc_private_rw(12ULL * (eng->D / 32u) * sizeof(float));
@@ -1901,6 +1969,17 @@ int32_t m5x_forward(
         for (uint32_t bi = 0; bi < n_blocks; ++bi) {
             const auto& blk = eng->blocks[bi];
             const bool sc_ov = (blk.spec.ffn_kind == 2) && (M <= 12u) && !do_prof && !no_overlap_env;
+            int moe_done = 5; // 1=after w1, 2=after h32_mid, 3=after w2, 4=after norm, 5=after up (finished)
+            auto advance_moe = [&]() {
+                if (!sc_ov || moe_done >= 5) return;
+                if (moe_done == 1) {
+                    if (blk.moe.moe_mode != 0u) { eng->moe_stage_h32_mid(enc, blk.moe, M); moe_done = 2; return; }
+                    moe_done = 2;
+                }
+                if (moe_done == 2) { eng->moe_stage_w2(enc, blk.moe, M); moe_done = 3; return; }
+                if (moe_done == 3) { eng->moe_stage_norm(enc, blk.moe, M); moe_done = 4; return; }
+                if (moe_done == 4) { eng->moe_stage_up(enc, blk.moe, eng->ffn_out, M); moe_done = 5; return; }
+            };
 
             // --- MIXER (GDP or DSA) + Overlapped Shortcut Routed MoE! ---
             if (blk.spec.mixer_kind == 0) {
@@ -1915,115 +1994,144 @@ int32_t m5x_forward(
                 eng->mtl.barrier(enc);
                 if (do_prof) t_gdp_proj += flush_and_time(eng, cb, enc);
 
-                // Slot 2: Causal Conv1d + Decay/Beta (+ Shortcut MoE H32 & router select)
                 size_t conv_off = size_t(gslot) * 3u * eng->gdp_conv_dim * 2u;
                 size_t cwin_off = size_t(gslot) * (3u + eng->max_spec_M) * eng->gdp_conv_dim * 2u;
-                id<MTLBuffer> recur_qkv_in = eng->gdp_qkv_gate;
-                uint32_t recur_stride = row_stride;
-                if (M <= 12u || is_spec_verify) {
-                    m5x::GdpConvParams cp{M, eng->gdp_conv_dim, eng->gdp_conv_k, is_spec_verify ? 1u : 0u};
-                    eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_silu_decode);
+                size_t s_off    = size_t(gslot) * eng->gdp_H * 64u * 128u * sizeof(float);
+                size_t rk_off   = size_t(gslot) * eng->max_spec_M * eng->gdp_k_dim * sizeof(float);
+                size_t rv_off   = size_t(gslot) * eng->max_spec_M * eng->gdp_v_dim * 2u;
+                size_t rg_off   = size_t(gslot) * eng->max_spec_M * eng->gdp_H * sizeof(float);
+                size_t rb_off   = size_t(gslot) * eng->max_spec_M * eng->gdp_H * eng->gdp_hh * sizeof(float);
+
+                if (M <= 12u && eng->use_gdp_mega) {
+                    // Layer-Wise Fused GDP Core Megakernel (conv1d+SiLU+decay_beta+Householder3+Mamba2RMSNorm+H32)!
+                    // Eliminates 3 kernels + 2 full-chip barriers per GDP layer + all gdp_g/gdp_b/gdp_o DRAM traffic!
+                    m5x::GdpFusedParams fp{
+                        M, eng->gdp_H, eng->gdp_hh, eng->gdp_q_dim, eng->gdp_k_dim, eng->gdp_v_dim,
+                        eng->gdp_conv_dim, row_stride,
+                        1.0f / std::sqrt(float(eng->gdp_K)), eng->gdp_lb, eng->norm_eps,
+                        eng->gdp_has_lb ? 1u : 0u, is_spec_verify ? 1u : 0u,
+                        (blk.gdp_wo.mode == 2) ? 1u : 0u, eng->next_tree_b_slot, 0u
+                    };
+                    eng->mtl.set_pso(enc, m5x::PSO_gdp_fused_core_decode);
                     eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
                     eng->mtl.set_buf(enc, blk.gdp_conv_w, 0, 1);
                     eng->mtl.set_buf(enc, eng->all_gdp_conv, conv_off, 2);
                     eng->mtl.set_buf(enc, eng->all_conv_win, cwin_off, 3);
-                    eng->mtl.set_bytes(enc, &cp, sizeof(cp), 4);
-                    eng->mtl.set_bytes(enc, &row_stride, sizeof(uint32_t), 5);
-                    eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
+                    eng->mtl.set_buf(enc, eng->gdp_dec_beta, 0, 4);
+                    eng->mtl.set_buf(enc, blk.gdp_A_log, 0, 5);
+                    eng->mtl.set_buf(enc, blk.gdp_dt_bias, 0, 6);
+                    eng->mtl.set_buf(enc, eng->all_gdp_S, s_off, 7);
+                    eng->mtl.set_buf(enc, blk.gdp_o_norm, 0, 8);
+                    eng->mtl.set_buf(enc, eng->gdp_y_buf, 0, 9);
+                    eng->mtl.set_buf(enc, eng->gdp_yh_buf, 0, 10);
+                    eng->mtl.set_buf(enc, eng->all_rep_k, rk_off, 11);
+                    eng->mtl.set_buf(enc, eng->all_rep_v, rv_off, 12);
+                    eng->mtl.set_buf(enc, eng->all_rep_g, rg_off, 13);
+                    eng->mtl.set_buf(enc, eng->all_rep_beta, rb_off, 14);
+                    eng->mtl.set_bytes(enc, &fp, sizeof(fp), 15);
+                    eng->mtl.disp_tg(enc, MTLSizeMake(eng->gdp_H, 1, 1), MTLSizeMake(256, 1, 1));
+                    if (sc_ov) eng->moe_stage_route(enc, blk.moe, M, true);
+                    eng->mtl.barrier(enc);
+                    if (do_prof) t_gdp_state += flush_and_time(eng, cb, enc);
+
+                    // Slot 3: GDP output projection wo (+ Shortcut MoE routed w1!)
+                    eng->dispatch_dense(enc, blk.gdp_wo, eng->gdp_y_buf, eng->gdp_yh_buf, eng->mixer_out, M);
+                    if (sc_ov) { eng->moe_stage_w1(enc, blk.moe, M); moe_done = 1; }
+                    if (do_prof) t_gdp_proj += flush_and_time(eng, cb, enc);
                 } else {
-                    m5x::GdpConvParams cp{M, eng->gdp_conv_dim, eng->gdp_conv_k, 0u};
-                    eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_silu_prefill);
-                    eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
-                    eng->mtl.set_buf(enc, eng->gdp_qkv_conv, 0, 1);
-                    eng->mtl.set_buf(enc, blk.gdp_conv_w, 0, 2);
-                    eng->mtl.set_buf(enc, eng->all_gdp_conv, conv_off, 3);
-                    eng->mtl.set_bytes(enc, &cp, sizeof(cp), 4);
-                    eng->mtl.set_bytes(enc, &row_stride, sizeof(uint32_t), 5);
-                    eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, (M + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                    // Legacy multi-kernel GDP path (prefill M>=13 or M5X_NO_GDP_MEGA=1)
+                    id<MTLBuffer> recur_qkv_in = eng->gdp_qkv_gate;
+                    uint32_t recur_stride = row_stride;
+                    if (M <= 12u || is_spec_verify) {
+                        m5x::GdpConvParams cp{M, eng->gdp_conv_dim, eng->gdp_conv_k, is_spec_verify ? 1u : 0u};
+                        eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_silu_decode);
+                        eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
+                        eng->mtl.set_buf(enc, blk.gdp_conv_w, 0, 1);
+                        eng->mtl.set_buf(enc, eng->all_gdp_conv, conv_off, 2);
+                        eng->mtl.set_buf(enc, eng->all_conv_win, cwin_off, 3);
+                        eng->mtl.set_bytes(enc, &cp, sizeof(cp), 4);
+                        eng->mtl.set_bytes(enc, &row_stride, sizeof(uint32_t), 5);
+                        eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        m5x::GdpConvParams cp{M, eng->gdp_conv_dim, eng->gdp_conv_k, 0u};
+                        eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_silu_prefill);
+                        eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
+                        eng->mtl.set_buf(enc, eng->gdp_qkv_conv, 0, 1);
+                        eng->mtl.set_buf(enc, blk.gdp_conv_w, 0, 2);
+                        eng->mtl.set_buf(enc, eng->all_gdp_conv, conv_off, 3);
+                        eng->mtl.set_bytes(enc, &cp, sizeof(cp), 4);
+                        eng->mtl.set_bytes(enc, &row_stride, sizeof(uint32_t), 5);
+                        eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, (M + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                        eng->mtl.barrier(enc);
+
+                        eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_save_state);
+                        eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
+                        eng->mtl.set_buf(enc, eng->all_gdp_conv, conv_off, 1);
+                        eng->mtl.set_bytes(enc, &cp, sizeof(cp), 2);
+                        eng->mtl.set_bytes(enc, &row_stride, sizeof(uint32_t), 3);
+                        eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
+                        recur_qkv_in = eng->gdp_qkv_conv;
+                        recur_stride = eng->gdp_conv_dim;
+                    }
+                    {
+                        m5x::GdpDecayParams dp{M, eng->gdp_H, eng->gdp_hh, eng->gdp_has_lb ? 1u : 0u, eng->gdp_lb, 0u};
+                        eng->mtl.set_pso(enc, m5x::PSO_gdp_decay_beta);
+                        eng->mtl.set_buf(enc, eng->gdp_dec_beta, 0, 0);
+                        eng->mtl.set_buf(enc, blk.gdp_A_log, 0, 1);
+                        eng->mtl.set_buf(enc, blk.gdp_dt_bias, 0, 2);
+                        eng->mtl.set_buf(enc, eng->gdp_g_buf, 0, 3);
+                        eng->mtl.set_buf(enc, eng->gdp_b_buf, 0, 4);
+                        eng->mtl.set_bytes(enc, &dp, sizeof(dp), 5);
+                        eng->mtl.disp_tg(enc, MTLSizeMake((M * eng->gdp_H + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
+                    }
+                    if (sc_ov) eng->moe_stage_route(enc, blk.moe, M, true);
                     eng->mtl.barrier(enc);
 
-                    eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_save_state);
-                    eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
-                    eng->mtl.set_buf(enc, eng->all_gdp_conv, conv_off, 1);
-                    eng->mtl.set_bytes(enc, &cp, sizeof(cp), 2);
-                    eng->mtl.set_bytes(enc, &row_stride, sizeof(uint32_t), 3);
-                    eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
-                    recur_qkv_in = eng->gdp_qkv_conv;
-                    recur_stride = eng->gdp_conv_dim;
-                }
+                    {
+                        m5x::GdpRecurParams rp{
+                            M, eng->gdp_H, eng->gdp_K, eng->gdp_V, eng->gdp_hh,
+                            eng->gdp_q_dim, eng->gdp_k_dim, eng->gdp_v_dim,
+                            is_spec_verify ? 1u : 0u,
+                            1.0f / std::sqrt(float(eng->gdp_K)), 0u, 0u
+                        };
+                        eng->mtl.set_pso(enc, m5x::PSO_gdp_recurrence);
+                        eng->mtl.set_buf(enc, recur_qkv_in, 0, 0);
+                        eng->mtl.set_buf(enc, eng->gdp_g_buf, 0, 1);
+                        eng->mtl.set_buf(enc, eng->gdp_b_buf, 0, 2);
+                        eng->mtl.set_buf(enc, eng->all_gdp_S, s_off, 3);
+                        eng->mtl.set_buf(enc, eng->gdp_o_buf, 0, 4);
+                        eng->mtl.set_buf(enc, eng->all_rep_k, rk_off, 5);
+                        eng->mtl.set_buf(enc, eng->all_rep_v, rv_off, 6);
+                        eng->mtl.set_buf(enc, eng->all_rep_g, rg_off, 7);
+                        eng->mtl.set_buf(enc, eng->all_rep_beta, rb_off, 8);
+                        eng->mtl.set_bytes(enc, &rp, sizeof(rp), 9);
+                        eng->mtl.set_bytes(enc, &recur_stride, sizeof(uint32_t), 10);
+                        eng->mtl.disp_tg(enc, MTLSizeMake(eng->gdp_H, 4, 1), MTLSizeMake(128, 1, 1));
+                    }
+                    if (sc_ov) { eng->moe_stage_w1(enc, blk.moe, M); moe_done = 1; }
+                    eng->mtl.barrier(enc);
 
-                {
-                    m5x::GdpDecayParams dp{M, eng->gdp_H, eng->gdp_hh, eng->gdp_has_lb ? 1u : 0u, eng->gdp_lb, 0u};
-                    eng->mtl.set_pso(enc, m5x::PSO_gdp_decay_beta);
-                    eng->mtl.set_buf(enc, eng->gdp_dec_beta, 0, 0);
-                    eng->mtl.set_buf(enc, blk.gdp_A_log, 0, 1);
-                    eng->mtl.set_buf(enc, blk.gdp_dt_bias, 0, 2);
-                    eng->mtl.set_buf(enc, eng->gdp_g_buf, 0, 3);
-                    eng->mtl.set_buf(enc, eng->gdp_b_buf, 0, 4);
-                    eng->mtl.set_bytes(enc, &dp, sizeof(dp), 5);
-                    eng->mtl.disp_tg(enc, MTLSizeMake((M * eng->gdp_H + 127u) / 128u, 1, 1), MTLSizeMake(128, 1, 1));
-                }
-                if (sc_ov) eng->moe_stage_route(enc, blk.moe, M, true);
-                eng->mtl.barrier(enc);
+                    {
+                        m5x::GdpONormParams onp{M, eng->gdp_H, eng->gdp_V, eng->norm_eps, (blk.gdp_wo.mode == 2) ? 1u : 0u, 0u};
+                        uint32_t gi[2] = {eng->gdp_conv_dim, row_stride};
+                        eng->mtl.set_pso(enc, m5x::PSO_gdp_o_norm_mamba2);
+                        eng->mtl.set_buf(enc, eng->gdp_o_buf, 0, 0);
+                        eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 1);
+                        eng->mtl.set_buf(enc, blk.gdp_o_norm, 0, 2);
+                        eng->mtl.set_buf(enc, eng->gdp_y_buf, 0, 3);
+                        eng->mtl.set_buf(enc, eng->gdp_yh_buf, 0, 4);
+                        eng->mtl.set_bytes(enc, &onp, sizeof(onp), 5);
+                        eng->mtl.set_bytes(enc, gi, sizeof(gi), 6);
+                        eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_H + 7u) / 8u, M, 1), MTLSizeMake(128, 1, 1));
+                    }
+                    advance_moe();
+                    eng->mtl.barrier(enc);
 
-                // Slot 3: Register-resident Householder-3 GDP Recurrence (+ Shortcut MoE routed w1!)
-                {
-                    size_t s_off  = size_t(gslot) * eng->gdp_H * 64u * 128u * sizeof(float);
-                    size_t rk_off = size_t(gslot) * eng->max_spec_M * eng->gdp_k_dim * sizeof(float);
-                    size_t rv_off = size_t(gslot) * eng->max_spec_M * eng->gdp_v_dim * 2u;
-                    size_t rg_off = size_t(gslot) * eng->max_spec_M * eng->gdp_H * sizeof(float);
-                    size_t rb_off = size_t(gslot) * eng->max_spec_M * eng->gdp_H * eng->gdp_hh * sizeof(float);
-                    m5x::GdpRecurParams rp{
-                        M, eng->gdp_H, eng->gdp_K, eng->gdp_V, eng->gdp_hh,
-                        eng->gdp_q_dim, eng->gdp_k_dim, eng->gdp_v_dim,
-                        is_spec_verify ? 1u : 0u,
-                        1.0f / std::sqrt(float(eng->gdp_K)), 0u, 0u
-                    };
-                    eng->mtl.set_pso(enc, m5x::PSO_gdp_recurrence);
-                    eng->mtl.set_buf(enc, recur_qkv_in, 0, 0);
-                    eng->mtl.set_buf(enc, eng->gdp_g_buf, 0, 1);
-                    eng->mtl.set_buf(enc, eng->gdp_b_buf, 0, 2);
-                    eng->mtl.set_buf(enc, eng->all_gdp_S, s_off, 3);
-                    eng->mtl.set_buf(enc, eng->gdp_o_buf, 0, 4);
-                    eng->mtl.set_buf(enc, eng->all_rep_k, rk_off, 5);
-                    eng->mtl.set_buf(enc, eng->all_rep_v, rv_off, 6);
-                    eng->mtl.set_buf(enc, eng->all_rep_g, rg_off, 7);
-                    eng->mtl.set_buf(enc, eng->all_rep_beta, rb_off, 8);
-                    eng->mtl.set_bytes(enc, &rp, sizeof(rp), 9);
-                    eng->mtl.set_bytes(enc, &recur_stride, sizeof(uint32_t), 10);
-                    eng->mtl.disp_tg(enc, MTLSizeMake(eng->gdp_H, 4, 1), MTLSizeMake(128, 1, 1));
+                    if (do_prof) t_gdp_state += flush_and_time(eng, cb, enc);
+                    eng->dispatch_dense(enc, blk.gdp_wo, eng->gdp_y_buf, eng->gdp_yh_buf, eng->mixer_out, M);
+                    advance_moe();
+                    if (do_prof) t_gdp_proj += flush_and_time(eng, cb, enc);
                 }
-                if (sc_ov) eng->moe_stage_w1(enc, blk.moe, M);
-                eng->mtl.barrier(enc);
-
-                // Slot 4: Mamba2 Gated RMSNorm (+ Shortcut MoE H32_mid or routed w2!)
-                {
-                    m5x::GdpONormParams onp{M, eng->gdp_H, eng->gdp_V, eng->norm_eps, (blk.gdp_wo.mode == 2) ? 1u : 0u, 0u};
-                    uint32_t gi[2] = {eng->gdp_conv_dim, row_stride};
-                    eng->mtl.set_pso(enc, m5x::PSO_gdp_o_norm_mamba2);
-                    eng->mtl.set_buf(enc, eng->gdp_o_buf, 0, 0);
-                    eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 1);
-                    eng->mtl.set_buf(enc, blk.gdp_o_norm, 0, 2);
-                    eng->mtl.set_buf(enc, eng->gdp_y_buf, 0, 3);
-                    eng->mtl.set_buf(enc, eng->gdp_yh_buf, 0, 4);
-                    eng->mtl.set_bytes(enc, &onp, sizeof(onp), 5);
-                    eng->mtl.set_bytes(enc, gi, sizeof(gi), 6);
-                    eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_H + 7u) / 8u, M, 1), MTLSizeMake(128, 1, 1));
-                }
-                if (sc_ov) {
-                    if (blk.moe.moe_mode != 0u) eng->moe_stage_h32_mid(enc, blk.moe, M);
-                    else eng->moe_stage_w2(enc, blk.moe, M);
-                }
-                eng->mtl.barrier(enc);
-
-                if (do_prof) t_gdp_state += flush_and_time(eng, cb, enc);
-                // Slot 5: GDP output projection wo (+ Shortcut MoE routed w2 or routed_norm!)
-                eng->dispatch_dense(enc, blk.gdp_wo, eng->gdp_y_buf, eng->gdp_yh_buf, eng->mixer_out, M);
-                if (sc_ov) {
-                    if (blk.moe.moe_mode != 0u) eng->moe_stage_w2(enc, blk.moe, M);
-                    else eng->moe_stage_norm(enc, blk.moe, M);
-                }
-                if (do_prof) t_gdp_proj += flush_and_time(eng, cb, enc);
             } else {
                 // DSA Sparse MQA (+ optional overlapped Shortcut Routed MoE!)
                 eng->encode_dsa(
@@ -2034,6 +2142,7 @@ int32_t m5x_forward(
                     eng->norm_a, eng->norm_ah, eng->mixer_out, M, start_pos,
                     sc_ov ? &blk.moe : nullptr, eng->norm_b, eng->norm_bh, true
                 );
+                if (sc_ov) moe_done = (blk.moe.moe_mode != 0u) ? 3 : 4;
                 if (do_prof) t_dsa_attn += flush_and_time(eng, cb, enc);
             }
             eng->mtl.barrier(enc);
@@ -2045,8 +2154,7 @@ int32_t m5x_forward(
             bool final_has_extra = false;
 
             if (blk.spec.ffn_kind != 0) {
-                // Slot 6: Write mixer_out to streams + read ffn_norm -> norm_a/norm_ah
-                // (Overlaps with Shortcut MoE routed_norm [if moe_mode!=0] or up_proj [if moe_mode==0]!)
+                // Write mixer_out to streams + read ffn_norm -> norm_a/norm_ah (+ next overlapped MoE stage!)
                 uint32_t wflags = 1u | 4u | (h32_dense ? 16u : 0u);
                 m5x::WideParams wp{M, eng->D, eng->num_residuals, wflags, eng->norm_eps, eng->norm_eps, eng->wide_max_forget, 0u};
                 eng->mtl.set_pso(enc, m5x::PSO_wide_write_read_norm);
@@ -2065,23 +2173,12 @@ int32_t m5x_forward(
                 eng->mtl.set_buf(enc, eng->norm_ah, 0, 12);
                 eng->mtl.set_bytes(enc, &wp, sizeof(wp), 13);
                 eng->mtl.disp_tg(enc, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1));
-                if (sc_ov) {
-                    if (blk.moe.moe_mode != 0u) eng->moe_stage_norm(enc, blk.moe, M);
-                    else eng->moe_stage_up(enc, blk.moe, eng->ffn_out, M);
-                }
+                advance_moe();
                 eng->mtl.barrier(enc);
 
                 if (blk.spec.ffn_kind == 1) {
-                    // Dense Clamped ReLU^2 FFN
-                    eng->dispatch_dense(enc, blk.dense_w1, eng->norm_a, eng->norm_ah, eng->dense_mid, M);
-                    eng->mtl.barrier(enc);
-                    uint32_t numel = M * eng->hidden_dim;
-                    m5x::ClampRelu2Params cp{numel, eng->relu2_clamp, 1.0f / eng->relu2_clamp, (blk.dense_w2.mode == 2) ? 1u : 0u};
-                    eng->mtl.set_pso(enc, m5x::PSO_clamped_relu2_bf16);
-                    eng->mtl.set_buf(enc, eng->dense_mid, 0, 0);
-                    eng->mtl.set_buf(enc, eng->dense_mid_h, 0, 1);
-                    eng->mtl.set_bytes(enc, &cp, sizeof(cp), 2);
-                    eng->mtl.disp_tg(enc, MTLSizeMake((numel + 511u) / 512u, 1, 1), MTLSizeMake(128, 1, 1));
+                    // Dense Clamped ReLU^2 FFN (fused w1+relu2 for Q8_0 or QH4 N>=8192!)
+                    eng->dispatch_dense_relu2(enc, blk.dense_w1, blk.dense_w2.mode, eng->norm_a, eng->norm_ah, eng->dense_mid, eng->dense_mid_h, M);
                     eng->mtl.barrier(enc);
                     eng->dispatch_dense(enc, blk.dense_w2, eng->dense_mid, eng->dense_mid_h, eng->ffn_out, M);
                     eng->mtl.barrier(enc);
@@ -2090,13 +2187,15 @@ int32_t m5x_forward(
                     final_ret_logit   = blk.ffn_ret_logit;
                     final_upd1        = eng->ffn_out;
                 } else if (sc_ov) {
-                    // Routed MoE already completed (or finishing up_proj concurrently with shared_w1)!
-                    // Slot 7: shared_w1 (+ moe_stage_up if moe_mode != 0)
-                    eng->dispatch_dense(enc, blk.moe.shared_w1, eng->norm_a, eng->norm_ah, eng->dense_mid, M);
-                    if (blk.moe.moe_mode != 0u) eng->moe_stage_up(enc, blk.moe, eng->ffn_out, M);
-                    eng->mtl.barrier(enc);
-                    // Slot 8: clamped_relu2(shared)
-                    {
+                    const bool f_sh = eng->can_fuse_w1_relu2(blk.moe.shared_w1, blk.moe.shared_w2.mode, M);
+                    if (f_sh) {
+                        eng->dispatch_dense_relu2(enc, blk.moe.shared_w1, blk.moe.shared_w2.mode, eng->norm_a, eng->norm_ah, eng->dense_mid, eng->dense_mid_h, M);
+                        advance_moe();
+                        eng->mtl.barrier(enc);
+                    } else {
+                        eng->dispatch_dense(enc, blk.moe.shared_w1, eng->norm_a, eng->norm_ah, eng->dense_mid, M);
+                        advance_moe();
+                        eng->mtl.barrier(enc);
                         uint32_t numel = M * eng->moe_H;
                         m5x::ClampRelu2Params cp{numel, eng->relu2_clamp, 1.0f / eng->relu2_clamp, (blk.moe.shared_w2.mode == 2) ? 1u : 0u};
                         eng->mtl.set_pso(enc, m5x::PSO_clamped_relu2_bf16);
@@ -2104,11 +2203,13 @@ int32_t m5x_forward(
                         eng->mtl.set_buf(enc, eng->dense_mid_h, 0, 1);
                         eng->mtl.set_bytes(enc, &cp, sizeof(cp), 2);
                         eng->mtl.disp_tg(enc, MTLSizeMake((numel + 511u) / 512u, 1, 1), MTLSizeMake(128, 1, 1));
+                        advance_moe();
+                        eng->mtl.barrier(enc);
                     }
-                    eng->mtl.barrier(enc);
-                    // Slot 9: shared_w2
                     eng->dispatch_dense(enc, blk.moe.shared_w2, eng->dense_mid, eng->dense_mid_h, eng->shared_out, M);
+                    advance_moe();
                     eng->mtl.barrier(enc);
+                    while (moe_done < 5) { advance_moe(); eng->mtl.barrier(enc); }
 
                     final_write_logit = blk.ffn_write_logit;
                     final_ret_logit   = blk.ffn_ret_logit;
@@ -2216,6 +2317,7 @@ int32_t m5x_forward(
         }
     }
 
+    eng->next_tree_b_slot = 0u;
     const int32_t* ids = (const int32_t*)[eng->argmax_id_buf contents];
     uint32_t last_slot = (return_all_logits && M <= eng->max_spec_M) ? (M - 1u) : 0u;
     return ids[last_slot];
@@ -2489,6 +2591,8 @@ void m5x_mtp_draft(
     }
 
     // Fallback (BF16/Q8 full-vocab draft head): step-by-step
+    ((int32_t*)[eng->draft_ids_buf contents])[12] = -1;
+    ((float*)[eng->draft_conf_buf contents])[12] = 100.0f;
     const bool h32_h = (head.mode == 2u);
     double total_gpu_ms = 0.0;
     int32_t cur_tok = last_tok;
@@ -2539,6 +2643,29 @@ void m5x_commit_and_draft_mtp(
     if (can_chain_gpu) {
         *(int32_t*)[eng->mtp_chain_tok contents] = next_tok;
     }
+    const bool branch_b = eng->next_commit_branch_b;
+    eng->next_commit_branch_b = false;
+    if (branch_b && cur_pos + 3u < eng->max_seq) {
+        const size_t eb = eng->kv_int8 ? 1u : 2u;
+        const size_t kv_row = size_t(eng->head_dim) * eb;
+        const size_t idx_row = size_t(eng->dsa_idx_D) * eb;
+        for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
+            uint8_t* kp = (uint8_t*)[eng->dsa_kv[i].k_cache contents];
+            uint8_t* vp = (uint8_t*)[eng->dsa_kv[i].v_cache contents];
+            uint8_t* ip = (uint8_t*)[eng->dsa_kv[i].idx_k_cache contents];
+            std::memcpy(kp + size_t(cur_pos + 1u) * kv_row, kp + size_t(cur_pos + 3u) * kv_row, kv_row);
+            std::memcpy(vp + size_t(cur_pos + 1u) * kv_row, vp + size_t(cur_pos + 3u) * kv_row, kv_row);
+            std::memcpy(ip + size_t(cur_pos + 1u) * idx_row, ip + size_t(cur_pos + 3u) * idx_row, idx_row);
+            if (eng->kv_int8) {
+                uint16_t* ks = (uint16_t*)[eng->dsa_kv[i].k_scale contents];
+                uint16_t* vs = (uint16_t*)[eng->dsa_kv[i].v_scale contents];
+                uint16_t* is = (uint16_t*)[eng->dsa_kv[i].idx_k_scale contents];
+                ks[cur_pos + 1u] = ks[cur_pos + 3u];
+                vs[cur_pos + 1u] = vs[cur_pos + 3u];
+                is[cur_pos + 1u] = is[cur_pos + 3u];
+            }
+        }
+    }
 
     double gpu_ms = 0.0;
     @autoreleasepool {
@@ -2549,7 +2676,7 @@ void m5x_commit_and_draft_mtp(
         if (eng->n_gdp_layers > 0) {
             m5x::GdpCommitParams cp{
                 eng->n_gdp_layers, n_keep, eng->gdp_H, eng->gdp_K, eng->gdp_V, eng->gdp_hh,
-                eng->gdp_conv_dim, eng->gdp_conv_k, eng->max_spec_M, 0u, 0u, 0u
+                eng->gdp_conv_dim, eng->gdp_conv_k, eng->max_spec_M, branch_b ? 1u : 0u, 0u, 0u
             };
             eng->mtl.set_pso(enc, m5x::PSO_gdp_replay_commit_ssm);
             eng->mtl.set_buf(enc, eng->all_gdp_S, 0, 0);
@@ -2567,9 +2694,9 @@ void m5x_commit_and_draft_mtp(
             eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, eng->n_gdp_layers, 1), MTLSizeMake(128, 1, 1));
         }
 
-        // 2. Simultaneously: copy last_hidden[n_keep - 1] -> mtp_h_cur + ingest accepted MTP KV!
+        // 2. Simultaneously: copy last_hidden[slot] -> mtp_h_cur + ingest accepted MTP KV!
         if (eng->mtp.loaded) {
-            uint32_t rp[2] = {eng->D, n_keep - 1u};
+            uint32_t rp[2] = {eng->D, branch_b ? 3u : (n_keep - 1u)};
             eng->mtl.set_pso(enc, m5x::PSO_copy_bf16_row);
             eng->mtl.set_buf(enc, eng->last_hidden, 0, 0);
             eng->mtl.set_buf(enc, eng->mtp_h_cur,   0, 1);
@@ -2675,6 +2802,29 @@ void m5x_commit_and_seed_mtp(
     if (n_acc_drafts > 0 && eng->mtp.loaded && accepted_drafts) {
         std::memcpy([eng->mtp_tok_buf contents], accepted_drafts, n_acc_drafts * sizeof(int32_t));
     }
+    const bool branch_b = eng->next_commit_branch_b;
+    eng->next_commit_branch_b = false;
+    if (branch_b && cur_pos + 3u < eng->max_seq) {
+        const size_t eb = eng->kv_int8 ? 1u : 2u;
+        const size_t kv_row = size_t(eng->head_dim) * eb;
+        const size_t idx_row = size_t(eng->dsa_idx_D) * eb;
+        for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
+            uint8_t* kp = (uint8_t*)[eng->dsa_kv[i].k_cache contents];
+            uint8_t* vp = (uint8_t*)[eng->dsa_kv[i].v_cache contents];
+            uint8_t* ip = (uint8_t*)[eng->dsa_kv[i].idx_k_cache contents];
+            std::memcpy(kp + size_t(cur_pos + 1u) * kv_row, kp + size_t(cur_pos + 3u) * kv_row, kv_row);
+            std::memcpy(vp + size_t(cur_pos + 1u) * kv_row, vp + size_t(cur_pos + 3u) * kv_row, kv_row);
+            std::memcpy(ip + size_t(cur_pos + 1u) * idx_row, ip + size_t(cur_pos + 3u) * idx_row, idx_row);
+            if (eng->kv_int8) {
+                uint16_t* ks = (uint16_t*)[eng->dsa_kv[i].k_scale contents];
+                uint16_t* vs = (uint16_t*)[eng->dsa_kv[i].v_scale contents];
+                uint16_t* is = (uint16_t*)[eng->dsa_kv[i].idx_k_scale contents];
+                ks[cur_pos + 1u] = ks[cur_pos + 3u];
+                vs[cur_pos + 1u] = vs[cur_pos + 3u];
+                is[cur_pos + 1u] = is[cur_pos + 3u];
+            }
+        }
+    }
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [eng->mtl.queue commandBufferWithUnretainedReferences];
         // 1. ReplaySSM commit + optional MTP ingest in ONE compute encoder!
@@ -2683,7 +2833,7 @@ void m5x_commit_and_seed_mtp(
             if (eng->n_gdp_layers > 0) {
                 m5x::GdpCommitParams cp{
                     eng->n_gdp_layers, n_keep, eng->gdp_H, eng->gdp_K, eng->gdp_V, eng->gdp_hh,
-                    eng->gdp_conv_dim, eng->gdp_conv_k, eng->max_spec_M, 0u, 0u, 0u
+                    eng->gdp_conv_dim, eng->gdp_conv_k, eng->max_spec_M, branch_b ? 1u : 0u, 0u, 0u
                 };
                 eng->mtl.set_pso(enc, m5x::PSO_gdp_replay_commit_ssm);
                 eng->mtl.set_buf(enc, eng->all_gdp_S, 0, 0);
@@ -2701,14 +2851,14 @@ void m5x_commit_and_seed_mtp(
                 eng->mtl.disp_tg(enc, MTLSizeMake((eng->gdp_conv_dim + 127u) / 128u, eng->n_gdp_layers, 1), MTLSizeMake(128, 1, 1));
             }
             if (n_acc_drafts > 0 && eng->mtp.loaded && cur_pos + n_acc_drafts <= eng->max_seq) {
-                encode_mtp_layer(eng, enc, eng->mtp_tok_buf, eng->last_hidden, eng->norm_a, eng->norm_ah, n_acc_drafts, cur_pos, false);
+                encode_mtp_layer(eng, enc, eng->mtp_tok_buf, eng->last_hidden, eng->norm_a, eng->norm_ah, n_acc_drafts, cur_pos, false, true);
             }
             [enc endEncoding];
         }
-        // 2. Blit last_hidden[n_keep - 1] -> mtp_h_cur in the SAME command buffer!
+        // 2. Blit last_hidden[slot] -> mtp_h_cur in the SAME command buffer!
         if (eng->mtp.loaded) {
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-            [bl copyFromBuffer:eng->last_hidden sourceOffset:size_t(n_keep - 1u) * eng->D * 2u
+            [bl copyFromBuffer:eng->last_hidden sourceOffset:size_t(branch_b ? 3u : (n_keep - 1u)) * eng->D * 2u
                       toBuffer:eng->mtp_h_cur destinationOffset:0 size:size_t(eng->D) * 2u];
             [bl endEncoding];
         }
@@ -2736,6 +2886,25 @@ static inline uint64_t splitmix64(uint64_t* state) {
 }
 
 // Exact Mistral 5 sampler: greedy if temperature <= 0, else temperature + min_p + top_p!
+void m5x_set_tree_mode(M5xEngine* eng, uint32_t tree_b_slot) {
+    if (!eng) return;
+    eng->next_tree_b_slot = (eng->use_gdp_mega && tree_b_slot == 3u) ? 3u : 0u;
+}
+
+void m5x_set_next_commit_branch_b(M5xEngine* eng, bool branch_b) {
+    if (!eng) return;
+    eng->next_commit_branch_b = branch_b;
+}
+
+int32_t m5x_last_draft_runner_up(const M5xEngine* eng, float* out_margin) {
+    if (out_margin) *out_margin = 100.0f;
+    if (!eng || !eng->draft_ids_buf || !eng->draft_conf_buf) return -1;
+    const int32_t* ids = (const int32_t*)[eng->draft_ids_buf contents];
+    const float*   cfs = (const float*)[eng->draft_conf_buf contents];
+    if (out_margin) *out_margin = cfs[12];
+    return ids[12];
+}
+
 void m5x_set_gpu_sampler(M5xEngine* eng, float temperature, float min_p, uint64_t seed) {
     if (!eng) return;
     if (temperature > 1e-5f) {
