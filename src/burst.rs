@@ -9,7 +9,9 @@
 
 pub const BURST_SENTINEL: i32 = i32::MAX;
 const BURST_N: usize = 3;
+const BURST_LONG_N: usize = 8; // Dual-order 8-gram index (from Basalt suffix_drafter.hpp) prevents common 3-grams from evicting long-range matches!
 const BURST_CAND: usize = 64;
+const BURST_LONG_CAND: usize = 16;
 const BURST_MAXLEN: usize = 64;
 const BURST_NONE: u32 = u32::MAX;
 const BURST_HSIZE: usize = 1 << 19; // 512K buckets (2 MiB, lazily allocated)
@@ -293,14 +295,16 @@ pub fn numeric_progression_draft(
 pub struct FlatNgramIndex {
     head: Vec<u32>,
     prev: Vec<u32>,
+    head8: Vec<u32>,
+    prev8: Vec<u32>,
     pub tok: Vec<i32>,
 }
 
 impl FlatNgramIndex {
     #[inline]
-    fn hash_ngram(t: &[i32]) -> u64 {
+    fn hash_slice(t: &[i32]) -> u64 {
         let mut h = 1469598103934665603u64;
-        for &tok in &t[..BURST_N] {
+        for &tok in t {
             h ^= (tok as u32) as u64;
             h = h.wrapping_mul(1099598103934665603u64 ^ 0x9e37_79b9_7f4a_7c15);
         }
@@ -309,13 +313,19 @@ impl FlatNgramIndex {
 
     #[inline]
     fn bucket_of(t: &[i32]) -> usize {
-        let h = Self::hash_ngram(t);
+        let h = Self::hash_slice(&t[..BURST_N]);
         ((h ^ (h >> 32)) as usize) & BURST_HMASK
     }
 
     #[inline]
-    fn has_sentinel(t: &[i32]) -> bool {
-        t[..BURST_N].contains(&BURST_SENTINEL)
+    fn bucket_of_long(t: &[i32]) -> usize {
+        let h = Self::hash_slice(&t[..BURST_LONG_N]);
+        ((h ^ (h >> 32)) as usize) & BURST_HMASK
+    }
+
+    #[inline]
+    fn has_sentinel_slice(t: &[i32]) -> bool {
+        t.contains(&BURST_SENTINEL)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -326,7 +336,11 @@ impl FlatNgramIndex {
         if !self.head.is_empty() {
             self.head.fill(BURST_NONE);
         }
+        if !self.head8.is_empty() {
+            self.head8.fill(BURST_NONE);
+        }
         self.prev.clear();
+        self.prev8.clear();
         self.tok.clear();
     }
 
@@ -337,17 +351,23 @@ impl FlatNgramIndex {
         if !self.head.is_empty() {
             let lo = c.max(BURST_N);
             for p in (lo..self.tok.len()).rev() {
-                if Self::has_sentinel(&self.tok[p - BURST_N..p]) {
-                    continue;
+                if !Self::has_sentinel_slice(&self.tok[p - BURST_N..p]) {
+                    let b = Self::bucket_of(&self.tok[p - BURST_N..p]);
+                    if self.head[b] == p as u32 {
+                        self.head[b] = self.prev[p];
+                    }
                 }
-                let b = Self::bucket_of(&self.tok[p - BURST_N..p]);
-                if self.head[b] == p as u32 {
-                    self.head[b] = self.prev[p];
+                if p >= BURST_LONG_N && !Self::has_sentinel_slice(&self.tok[p - BURST_LONG_N..p]) {
+                    let b8 = Self::bucket_of_long(&self.tok[p - BURST_LONG_N..p]);
+                    if self.head8[b8] == p as u32 {
+                        self.head8[b8] = self.prev8[p];
+                    }
                 }
             }
         }
         self.tok.truncate(c);
         self.prev.truncate(c);
+        self.prev8.truncate(c);
     }
 
     pub fn sync(&mut self, src: &[i32], check_prefix: bool) {
@@ -365,17 +385,23 @@ impl FlatNgramIndex {
         if src.len() > self.tok.len() {
             if self.head.is_empty() {
                 self.head.resize(BURST_HSIZE, BURST_NONE);
+                self.head8.resize(BURST_HSIZE, BURST_NONE);
             }
             let old_sz = self.tok.len();
             self.tok.extend_from_slice(&src[old_sz..]);
             self.prev.resize(src.len(), BURST_NONE);
+            self.prev8.resize(src.len(), BURST_NONE);
             for p in old_sz.max(BURST_N)..src.len() {
-                if Self::has_sentinel(&self.tok[p - BURST_N..p]) {
-                    continue;
+                if !Self::has_sentinel_slice(&self.tok[p - BURST_N..p]) {
+                    let b = Self::bucket_of(&self.tok[p - BURST_N..p]);
+                    self.prev[p] = self.head[b];
+                    self.head[b] = p as u32;
                 }
-                let b = Self::bucket_of(&self.tok[p - BURST_N..p]);
-                self.prev[p] = self.head[b];
-                self.head[b] = p as u32;
+                if p >= BURST_LONG_N && !Self::has_sentinel_slice(&self.tok[p - BURST_LONG_N..p]) {
+                    let b8 = Self::bucket_of_long(&self.tok[p - BURST_LONG_N..p]);
+                    self.prev8[p] = self.head8[b8];
+                    self.head8[b8] = p as u32;
+                }
             }
         }
     }
@@ -395,7 +421,7 @@ impl FlatNgramIndex {
             return None;
         }
         let tail_key = &tail[tail.len() - BURST_N..];
-        if Self::has_sentinel(tail_key) {
+        if Self::has_sentinel_slice(tail_key) {
             return None;
         }
 
@@ -468,6 +494,53 @@ impl FlatNgramIndex {
                 best_score = score;
                 best_dist = dist;
                 best_fwd = in_fwd;
+            }
+        }
+
+        // 3) Dual-order 8-gram fallback/extension: recovers long-range file matches whose
+        //    3-gram bucket was evicted by >64 intervening boilerplate repetitions!
+        if tail.len() >= BURST_LONG_N && !self.head8.is_empty() {
+            let lkey = &tail[tail.len() - BURST_LONG_N..];
+            if !Self::has_sentinel_slice(lkey) {
+                let b8 = Self::bucket_of_long(lkey);
+                let mut p_u32 = self.head8[b8];
+                let mut seen8 = 0usize;
+                while p_u32 != BURST_NONE && seen8 < BURST_LONG_CAND {
+                    let p = p_u32 as usize;
+                    p_u32 = self.prev8[p];
+                    seen8 += 1;
+                    if p >= self.tok.len() || self.tok[p] == BURST_SENTINEL {
+                        continue;
+                    }
+                    let mut m = 0usize;
+                    let max_m = BURST_MAXLEN.min(p).min(tail.len());
+                    while m < max_m
+                        && self.tok[p - 1 - m] != BURST_SENTINEL
+                        && self.tok[p - 1 - m] == tail[tail.len() - 1 - m]
+                    {
+                        m += 1;
+                    }
+                    if m < BURST_LONG_N {
+                        continue;
+                    }
+                    let in_fwd = cursor.is_some_and(|c| p >= c && p <= c.saturating_add(fwd_win));
+                    let dist = if in_fwd { p - cursor.unwrap() } else { usize::MAX };
+                    let score = m + if in_fwd { 16 } else { 0 };
+                    let better = if score > best_score {
+                        true
+                    } else if score == best_score {
+                        if in_fwd && best_fwd { dist < best_dist } else { m > best_len }
+                    } else {
+                        false
+                    };
+                    if better {
+                        best_pos = Some(p);
+                        best_len = m;
+                        best_score = score;
+                        best_dist = dist;
+                        best_fwd = in_fwd;
+                    }
+                }
             }
         }
 
@@ -707,7 +780,11 @@ impl BurstDrafter {
             let trigger = match m.src {
                 BurstSource::Pred => m.len >= 10 || (self.good >= self.pred_smin && m.len >= 4),
                 BurstSource::Hist | BurstSource::Shadow => {
-                    self.prompt_len >= 128 && ((self.good >= self.hist_smin && m.len >= 4) || m.len >= 10)
+                    let b = Self::bucket(m.len);
+                    self.prompt_len >= 128
+                        && ((self.good >= self.hist_smin && m.len >= 4)
+                            || (m.len >= 10 && self.hist_rate[b] >= 0.45)
+                            || m.len >= 16)
                 }
                 BurstSource::None | BurstSource::Numeric => false,
             };
@@ -967,6 +1044,23 @@ mod tests {
         let ext = bd.extend_neural_draft(&hist, 7779, &mut mtp, 11);
         assert!(ext.is_some());
         assert_eq!(&mtp[..7], &[7780, 265, 266, 267, 268, 269, 270]);
+    }
+
+    #[test]
+    fn dual_order_8gram_survives_3gram_eviction() {
+        let mut doc: Vec<i32> = Vec::new();
+        // Original unique 8-gram match followed by target continuation [888, 889]
+        doc.extend_from_slice(&[50, 51, 52, 53, 54, 10, 11, 12, 888, 889]);
+        // Flood the 3-gram [10, 11, 12] bucket with 80 unrelated repetitions (> BURST_CAND=64)!
+        for i in 0..80 {
+            doc.extend_from_slice(&[2000 + i, 10, 11, 12, 3000 + i]);
+        }
+        let mut idx = FlatNgramIndex::default();
+        idx.build(&doc);
+        let tail = vec![50, 51, 52, 53, 54, 10, 11, 12];
+        let (pos, mlen, _) = idx.find(&tail, None, 512).expect("8-gram must recover evicted 3-gram");
+        assert_eq!(mlen, 8);
+        assert_eq!(doc[pos], 888);
     }
 
     #[test]

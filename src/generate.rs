@@ -597,8 +597,19 @@ where
     }
     let mut ema_draft_ms: f64 = 1.8;
     let mut ema_acc: f32 = 2.5;
-    let mut ema_cal_acc = [0.75f32; 12];
-    let mut ema_cal_conf = [0.75f32; 12];
+    // 8-bin empirical confidence calibration (mined from Basalt draft_cum.hpp / draft_policy.hpp):
+    // Maps raw MTP top-1 probability into decayed (obs_acc, obs_tot) bins with empirical priors!
+    const CONF_PRIORS: [f32; 8] = [0.20, 0.42, 0.60, 0.74, 0.84, 0.92, 0.96, 0.99];
+    let mut bin_acc = [0.0f32; 8];
+    let mut bin_tot = [0.0f32; 8];
+    for i in 0..8 {
+        bin_tot[i] = 2.0;
+        bin_acc[i] = 2.0 * CONF_PRIORS[i];
+    }
+    let conf_bin = |p: f32| -> usize {
+        if p < 0.30 { 0 } else if p < 0.50 { 1 } else if p < 0.70 { 2 } else if p < 0.80 { 3 }
+        else if p < 0.90 { 4 } else if p < 0.95 { 5 } else if p < 0.99 { 6 } else { 7 }
+    };
     let mut copy_lock: u32 = 0;
 
     // Pre-drafted MTP buffer from fused commit_and_draft_mtp (eliminates 3-5 GPU syncs/step!)
@@ -658,8 +669,8 @@ where
                         let mut best_k: usize = 1;
                         let mut best_rate = 0.0f64;
                         for k in 0..max_d {
-                            let mult = (ema_cal_acc[k] / ema_cal_conf[k].max(1e-3)).clamp(0.55, 1.30);
-                            let pk = (mtp_conf[k] * mult).clamp(0.02, 0.99) as f64;
+                            let bi = conf_bin(mtp_conf[k]);
+                            let pk = (bin_acc[bi] / bin_tot[bi].max(1e-3)).clamp(0.02, 0.99) as f64;
                             cum_p *= pk;
                             exp_tok += cum_p;
                             let m_tot = (k + 2).min(12);
@@ -738,8 +749,8 @@ where
                             let mut best_k: usize = 1;
                             let mut best_rate = 0.0f64;
                             for k in 0..max_d {
-                                let mult = (ema_cal_acc[k] / ema_cal_conf[k].max(1e-3)).clamp(0.55, 1.30);
-                                let pk = (mtp_conf[k] * mult).clamp(0.02, 0.99) as f64;
+                                let bi = conf_bin(mtp_conf[k]);
+                                let pk = (bin_acc[bi] / bin_tot[bi].max(1e-3)).clamp(0.02, 0.99) as f64;
                                 cum_p *= pk;
                                 exp_tok += cum_p;
                                 let m_tot = (k + 2).min(12);
@@ -855,13 +866,15 @@ where
                     if !hit_branch_b {
                         let eval_n = (n_acc + 1).min(used_conf.len()).min(if use_tree { 2 } else { 12 });
                         for k in 0..eval_n {
+                            let bi = conf_bin(used_conf[k]);
                             let hit = if k < n_acc { 1.0f32 } else { 0.0f32 };
-                            ema_cal_acc[k] = 0.90 * ema_cal_acc[k] + 0.10 * hit;
-                            ema_cal_conf[k] = 0.90 * ema_cal_conf[k] + 0.10 * used_conf[k].clamp(0.05, 0.99);
+                            bin_acc[bi] = 0.95 * bin_acc[bi] + hit;
+                            bin_tot[bi] = 0.95 * bin_tot[bi] + 1.0;
                         }
                     } else if !used_conf.is_empty() {
-                        ema_cal_acc[0] = 0.90 * ema_cal_acc[0];
-                        ema_cal_conf[0] = 0.90 * ema_cal_conf[0] + 0.10 * used_conf[0].clamp(0.05, 0.99);
+                        let bi = conf_bin(used_conf[0]);
+                        bin_acc[bi] = 0.95 * bin_acc[bi];
+                        bin_tot[bi] = 0.95 * bin_tot[bi] + 1.0;
                     }
                 }
                 if !use_burst {
