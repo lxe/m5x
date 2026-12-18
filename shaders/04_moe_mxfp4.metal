@@ -489,52 +489,57 @@ kernel void moe_build_buckets_and_tiles(
     constant uint4&     P          [[buffer(12)]], // x=num_pairs, y=E(512), z=w1_grid_x, w=w2_grid_x
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    threadgroup uint cnt[512];
-    threadgroup uint off[512];
-    threadgroup uint cur[512];
+    threadgroup atomic_uint cnt[512];
+    threadgroup atomic_uint cur[512];
     const uint np = P.x, E = P.y;
 
-    for (uint e = tid; e < E; e += 256u) cnt[e] = 0u;
+    for (uint e = tid; e < E; e += 256u) {
+        atomic_store_explicit(&cnt[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint p = tid; p < np; p += 256u) {
+        uint e = pair_exp[p];
+        if (e < E) atomic_fetch_add_explicit(&cnt[e], 1u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        for (uint p = 0u; p < np; ++p) {
-            uint e = pair_exp[p];
-            if (e < E) cnt[e] += 1u;
-        }
         uint run = 0u;
         uint n32 = 0u, n16 = 0u;
         for (uint e = 0u; e < E; ++e) {
-            off[e] = run;
-            cur[e] = run;
-            uint c = cnt[e];
+            atomic_store_explicit(&cur[e], run, memory_order_relaxed);
+            uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+            uint base = run;
             run += c;
             uint pos = 0u;
             while (pos < c) {
                 uint rem = c - pos;
                 if (rem > 16u) {
                     uint take = min(rem, 32u);
-                    tiles32[n32++] = MoeTile{e, off[e] + pos, take, 0u};
+                    tiles32[n32++] = MoeTile{e, base + pos, take, 0u};
                     pos += take;
                 } else {
-                    tiles16[n16++] = MoeTile{e, off[e] + pos, rem, 0u};
+                    tiles16[n16++] = MoeTile{e, base + pos, rem, 0u};
                     pos += rem;
                 }
-            }
-        }
-        for (uint p = 0u; p < np; ++p) {
-            uint e = pair_exp[p];
-            if (e < E) {
-                uint dst = cur[e]++;
-                sort_tok[dst] = pair_tok[p];
-                sort_pid[dst] = p;
-                sort_w[dst]   = pair_w[p];
             }
         }
         ind_w1_32[0] = P.z; ind_w1_32[1] = n32; ind_w1_32[2] = 1u;
         ind_w1_16[0] = P.z; ind_w1_16[1] = n16; ind_w1_16[2] = 1u;
         ind_w2_32[0] = P.w; ind_w2_32[1] = n32; ind_w2_32[2] = 1u;
         ind_w2_16[0] = P.w; ind_w2_16[1] = n16; ind_w2_16[2] = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint p = tid; p < np; p += 256u) {
+        uint e = pair_exp[p];
+        if (e < E) {
+            uint dst = atomic_fetch_add_explicit(&cur[e], 1u, memory_order_relaxed);
+            sort_tok[dst] = pair_tok[p];
+            sort_pid[dst] = p;
+            sort_w[dst]   = pair_w[p];
+        }
     }
 }
 

@@ -76,6 +76,7 @@ typedef struct {
     uint32_t head_quant_mode;  // 0=BF16 lossless, 1=Q8_0, 2=QH4
     uint32_t moe_quant_mode;   // 0=MXFP4 lossless (4.25bpw), 1=QH3 (3.5bpw), 2=QH25 (w1=QH2, w2=QH3)
     float    swift_thresh;     // 0.0=off; >0=Verify-Consensus singleton-tail pruning
+    bool     kv_int8;          // true=per-token symmetric INT8 DSA/MTP KV & indexer cache
     bool     enable_profile;
 
     // Optional calibrated draft vocabulary shortlist for fast MTP head
@@ -180,6 +181,7 @@ void m5x_mtp_draft(
 );
 
 // Sample from logits[slot] with temperature, top_p, and min_p (Mistral 5 default: T=1.0, top_p=1.0, min_p=0.005).
+void m5x_set_gpu_sampler(M5xEngine* eng, float temperature, float min_p, uint64_t seed);
 int32_t m5x_sample_logits(M5xEngine* eng, uint32_t slot, float temperature, float top_p, float min_p, uint64_t* rng_state);
 int32_t m5x_argmax_slot(const M5xEngine* eng, uint32_t slot);
 const float* m5x_logits_ptr(const M5xEngine* eng, uint32_t slot);

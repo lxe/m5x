@@ -168,7 +168,8 @@ kernel void quantize_mxfp4_to_qh3(
     if (lane == 0u) {
         device uint* dst = W_qh3 + (ulong(row) * Kb + blk) * 3u;
         dst[0] = w0; dst[1] = w1; dst[2] = w2;
-        S_qh3[ulong(row) * Kb + blk] = half(final_sc * (1.0f / 32.0f));
+        float gain = (P.pad != 0u) ? as_type<float>(P.pad) : 1.0f;
+        S_qh3[ulong(row) * Kb + blk] = half(final_sc * gain * (1.0f / 32.0f));
     }
 }
 
@@ -209,7 +210,7 @@ kernel void quantize_mxfp4_to_qh2(
         W_qh2[ulong(row) * (P.K >> 2) + blk * 8u + (lane >> 2)] =
             uchar((q & 3u) | ((q1 & 3u) << 2) | ((q2 & 3u) << 4) | ((q3 & 3u) << 6));
     }
-    if (lane == 0u) S_qh2[ulong(row) * Kb + blk] = half(final_sc * (1.0f / 32.0f));
+    if (lane == 0u) { float gain = (P.pad != 0u) ? as_type<float>(P.pad) : 1.0f; S_qh2[ulong(row) * Kb + blk] = half(final_sc * gain * (1.0f / 32.0f)); }
 }
 
 template<uint M_STATIC>
@@ -448,7 +449,7 @@ DEF_QH4_HEAD(9)  DEF_QH4_HEAD(10) DEF_QH4_HEAD(11) DEF_QH4_HEAD(12)
 #undef DEF_QH4_HEAD
 
 kernel void qh2_moe_w1_relu2_m1(
-    device const bfloat* X_h      [[buffer(0)]],
+    device const half*   X_h      [[buffer(0)]],
     device const uchar*  W1       [[buffer(1)]],
     device const half*   S1       [[buffer(2)]],
     device const uint*   pair_exp [[buffer(3)]],
@@ -472,21 +473,21 @@ kernel void qh2_moe_w1_relu2_m1(
     float a0 = 0.0f, a1 = 0.0f;
     for (uint k = lane * 16u; k < K; k += 512u) {
         uint kb = k >> 5, ko = k >> 2;
-        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(X_h + k + 0u));
-        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(X_h + k + 4u));
-        float4 x2 = float4(*reinterpret_cast<device const bfloat4*>(X_h + k + 8u));
-        float4 x3 = float4(*reinterpret_cast<device const bfloat4*>(X_h + k + 12u));
+        half4 x0 = *reinterpret_cast<device const half4*>(X_h + k + 0u);
+        half4 x1 = *reinterpret_cast<device const half4*>(X_h + k + 4u);
+        half4 x2 = *reinterpret_cast<device const half4*>(X_h + k + 8u);
+        half4 x3 = *reinterpret_cast<device const half4*>(X_h + k + 12u);
         {
             uchar4 q = *reinterpret_cast<device const uchar4*>(wp0 + ko);
-            float d = dot(x0, decode_q2g_4_pair_f(q.x)) + dot(x1, decode_q2g_4_pair_f(q.y))
-                    + dot(x2, decode_q2g_4_pair_f(q.z)) + dot(x3, decode_q2g_4_pair_f(q.w));
-            a0 += d * float(sp0[kb]);
+            half d = dot(x0, decode_q2g_4_pair_h(q.x)) + dot(x1, decode_q2g_4_pair_h(q.y))
+                   + dot(x2, decode_q2g_4_pair_h(q.z)) + dot(x3, decode_q2g_4_pair_h(q.w));
+            a0 += float(d) * float(sp0[kb]);
         }
         {
             uchar4 q = *reinterpret_cast<device const uchar4*>(wp1 + ko);
-            float d = dot(x0, decode_q2g_4_pair_f(q.x)) + dot(x1, decode_q2g_4_pair_f(q.y))
-                    + dot(x2, decode_q2g_4_pair_f(q.z)) + dot(x3, decode_q2g_4_pair_f(q.w));
-            a1 += d * float(sp1[kb]);
+            half d = dot(x0, decode_q2g_4_pair_h(q.x)) + dot(x1, decode_q2g_4_pair_h(q.y))
+                   + dot(x2, decode_q2g_4_pair_h(q.z)) + dot(x3, decode_q2g_4_pair_h(q.w));
+            a1 += float(d) * float(sp1[kb]);
         }
     }
     float s0 = simd_sum(a0), s1 = simd_sum(a1);
@@ -497,7 +498,7 @@ kernel void qh2_moe_w1_relu2_m1(
 }
 
 kernel void qh3_moe_w1_relu2_m1(
-    device const bfloat* X_h      [[buffer(0)]],
+    device const half*   X_h      [[buffer(0)]],
     device const uint*   W1       [[buffer(1)]],
     device const half*   S1       [[buffer(2)]],
     device const uint*   pair_exp [[buffer(3)]],
@@ -525,15 +526,15 @@ kernel void qh3_moe_w1_relu2_m1(
     float a0 = 0.0f, a1 = 0.0f;
     for (uint k = lane * 8u; k < K; k += 256u) {
         uint blk = k >> 5;
-        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(X_h + k + 0u));
-        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(X_h + k + 4u));
+        half4 x0 = *reinterpret_cast<device const half4*>(X_h + k + 0u);
+        half4 x1 = *reinterpret_cast<device const half4*>(X_h + k + 4u);
         {
-            float4 w0, w1; decode_q3g_8_blk_f(wp0 + blk * 3u, w_off, sh, two_w, w0, w1);
-            a0 += (dot(x0, w0) + dot(x1, w1)) * float(sp0[blk]);
+            half4 w0, w1; decode_q3g_8_blk_h(wp0 + blk * 3u, w_off, sh, two_w, w0, w1);
+            a0 += float(dot(x0, w0) + dot(x1, w1)) * float(sp0[blk]);
         }
         {
-            float4 w0, w1; decode_q3g_8_blk_f(wp1 + blk * 3u, w_off, sh, two_w, w0, w1);
-            a1 += (dot(x0, w0) + dot(x1, w1)) * float(sp1[blk]);
+            half4 w0, w1; decode_q3g_8_blk_h(wp1 + blk * 3u, w_off, sh, two_w, w0, w1);
+            a1 += float(dot(x0, w0) + dot(x1, w1)) * float(sp1[blk]);
         }
     }
     float s0 = simd_sum(a0), s1 = simd_sum(a1);
@@ -545,7 +546,7 @@ kernel void qh3_moe_w1_relu2_m1(
 
 // 4-SG Split-K QH3 w2_reduce_m1 (grid = N = 768/1536 TGs across 80 M5 Ultra cores!)
 kernel void qh3_moe_w2_reduce_m1(
-    device const bfloat* H_h      [[buffer(0)]],
+    device const half*   H_h      [[buffer(0)]],
     device const uint*   W2       [[buffer(1)]],
     device const half*   S2       [[buffer(2)]],
     device const uint*   pair_exp [[buffer(3)]],
@@ -568,17 +569,17 @@ kernel void qh3_moe_w2_reduce_m1(
     for (uint ks = 0u; ks < P.topk; ++ks) {
         uint e = pair_exp[ks];
         float rw = pair_w[ks];
-        device const bfloat* hp = H_h + ulong(ks) * K;
+        device const half*   hp = H_h + ulong(ks) * K;
         device const uint*   wp = W2 + (ulong(e) * P.N + row) * K3u;
         device const half*   sp = S2 + (ulong(e) * P.N + row) * Kb;
         float acc = 0.0f;
         for (uint k = k_start; k < K; k += 1024u) {
             uint blk = k >> 5;
-            float4 w0, w1;
-            decode_q3g_8_blk_f(wp + blk * 3u, w_off, sh, two_w, w0, w1);
-            float4 h0 = float4(*reinterpret_cast<device const bfloat4*>(hp + k + 0u));
-            float4 h1 = float4(*reinterpret_cast<device const bfloat4*>(hp + k + 4u));
-            acc += (dot(h0, w0) + dot(h1, w1)) * float(sp[blk]);
+            half4 w0, w1;
+            decode_q3g_8_blk_h(wp + blk * 3u, w_off, sh, two_w, w0, w1);
+            half4 h0 = *reinterpret_cast<device const half4*>(hp + k + 0u);
+            half4 h1 = *reinterpret_cast<device const half4*>(hp + k + 4u);
+            acc += float(dot(h0, w0) + dot(h1, w1)) * float(sp[blk]);
         }
         total += simd_sum(acc) * rw;
     }
@@ -593,7 +594,7 @@ kernel void qh3_moe_w2_reduce_m1(
 // --- Zero-spill specialized M=2..12 dedup kernels (QH2 w1, QH3 w1, QH3 w2) ---
 template<uint CNT>
 inline void qh2_w1_dedup_tile(
-    device const bfloat* X_h,
+    device const half* X_h,
     device const uchar* wp0, device const half* sp0,
     device const uchar* wp1, device const half* sp1,
     const DedupExp de, uint c0, bool has1, uint row0,
@@ -609,23 +610,23 @@ inline void qh2_w1_dedup_tile(
         uint kb = k >> 5, ko = k >> 2;
         uchar4 q0 = *reinterpret_cast<device const uchar4*>(wp0 + ko);
         float sc0 = float(sp0[kb]);
-        float4 w0a = decode_q2g_4_pair_f(q0.x), w0b = decode_q2g_4_pair_f(q0.y),
-               w0c = decode_q2g_4_pair_f(q0.z), w0d = decode_q2g_4_pair_f(q0.w);
+        half4 w0a = decode_q2g_4_pair_h(q0.x), w0b = decode_q2g_4_pair_h(q0.y),
+              w0c = decode_q2g_4_pair_h(q0.z), w0d = decode_q2g_4_pair_h(q0.w);
 
         uchar4 q1 = *reinterpret_cast<device const uchar4*>(wp1 + ko);
         float sc1 = float(sp1[kb]);
-        float4 w1a = decode_q2g_4_pair_f(q1.x), w1b = decode_q2g_4_pair_f(q1.y),
-               w1c = decode_q2g_4_pair_f(q1.z), w1d = decode_q2g_4_pair_f(q1.w);
+        half4 w1a = decode_q2g_4_pair_h(q1.x), w1b = decode_q2g_4_pair_h(q1.y),
+              w1c = decode_q2g_4_pair_h(q1.z), w1d = decode_q2g_4_pair_h(q1.w);
 
         #pragma unroll
         for (uint c = 0u; c < CNT; ++c) {
-            device const bfloat* xp = X_h + ulong(tids[c]) * K + k;
-            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp + 0u));
-            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
-            float4 x2 = float4(*reinterpret_cast<device const bfloat4*>(xp + 8u));
-            float4 x3 = float4(*reinterpret_cast<device const bfloat4*>(xp + 12u));
-            a0[c] += (dot(x0, w0a) + dot(x1, w0b) + dot(x2, w0c) + dot(x3, w0d)) * sc0;
-            a1[c] += (dot(x0, w1a) + dot(x1, w1b) + dot(x2, w1c) + dot(x3, w1d)) * sc1;
+            device const half* xp = X_h + ulong(tids[c]) * K + k;
+            half4 x0 = *reinterpret_cast<device const half4*>(xp + 0u);
+            half4 x1 = *reinterpret_cast<device const half4*>(xp + 4u);
+            half4 x2 = *reinterpret_cast<device const half4*>(xp + 8u);
+            half4 x3 = *reinterpret_cast<device const half4*>(xp + 12u);
+            a0[c] += float(dot(x0, w0a) + dot(x1, w0b) + dot(x2, w0c) + dot(x3, w0d)) * sc0;
+            a1[c] += float(dot(x0, w1a) + dot(x1, w1b) + dot(x2, w1c) + dot(x3, w1d)) * sc1;
         }
     }
     #pragma unroll
@@ -640,7 +641,7 @@ inline void qh2_w1_dedup_tile(
 }
 
 kernel void qh2_moe_w1_relu2_dedup(
-    device const bfloat*   X_h   [[buffer(0)]],
+    device const half*     X_h   [[buffer(0)]],
     device const uchar*    W1    [[buffer(1)]],
     device const half*     S1    [[buffer(2)]],
     device const DedupExp* dedup [[buffer(3)]],
@@ -679,7 +680,7 @@ kernel void qh2_moe_w1_relu2_dedup(
 
 template<uint CNT>
 inline void qh3_w1_dedup_tile(
-    device const bfloat* X_h,
+    device const half* X_h,
     device const uint* wp0, device const half* sp0,
     device const uint* wp1, device const half* sp1,
     const DedupExp de, uint c0, bool has1, uint row0,
@@ -696,16 +697,16 @@ inline void qh3_w1_dedup_tile(
     for (uint k = lane * 8u; k < K; k += 256u) {
         uint blk = k >> 5;
         float sc0 = float(sp0[blk]), sc1 = float(sp1[blk]);
-        float4 w0a, w0b, w1a, w1b;
-        decode_q3g_8_blk_f(wp0 + blk * 3u, w_off, sh, two_w, w0a, w0b);
-        decode_q3g_8_blk_f(wp1 + blk * 3u, w_off, sh, two_w, w1a, w1b);
+        half4 w0a, w0b, w1a, w1b;
+        decode_q3g_8_blk_h(wp0 + blk * 3u, w_off, sh, two_w, w0a, w0b);
+        decode_q3g_8_blk_h(wp1 + blk * 3u, w_off, sh, two_w, w1a, w1b);
         #pragma unroll
         for (uint c = 0u; c < CNT; ++c) {
-            device const bfloat* xp = X_h + ulong(tids[c]) * K + k;
-            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp + 0u));
-            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
-            a0[c] += (dot(x0, w0a) + dot(x1, w0b)) * sc0;
-            a1[c] += (dot(x0, w1a) + dot(x1, w1b)) * sc1;
+            device const half* xp = X_h + ulong(tids[c]) * K + k;
+            half4 x0 = *reinterpret_cast<device const half4*>(xp + 0u);
+            half4 x1 = *reinterpret_cast<device const half4*>(xp + 4u);
+            a0[c] += float(dot(x0, w0a) + dot(x1, w0b)) * sc0;
+            a1[c] += float(dot(x0, w1a) + dot(x1, w1b)) * sc1;
         }
     }
     #pragma unroll
@@ -720,7 +721,7 @@ inline void qh3_w1_dedup_tile(
 }
 
 kernel void qh3_moe_w1_relu2_dedup(
-    device const bfloat*   X_h   [[buffer(0)]],
+    device const half*     X_h   [[buffer(0)]],
     device const uint*     W1    [[buffer(1)]],
     device const half*     S1    [[buffer(2)]],
     device const DedupExp* dedup [[buffer(3)]],
@@ -759,7 +760,7 @@ kernel void qh3_moe_w1_relu2_dedup(
 
 template<uint CNT>
 inline void qh3_w2_dedup_tile(
-    device const bfloat* H_h,
+    device const half* H_h,
     device const uint* wp0, device const half* sp0,
     device const uint* wp1, device const half* sp1,
     const DedupExp de, uint c0, bool has1, uint row0,
@@ -776,16 +777,16 @@ inline void qh3_w2_dedup_tile(
     for (uint k = lane * 8u; k < K; k += 256u) {
         uint blk = k >> 5;
         float sc0 = float(sp0[blk]), sc1 = float(sp1[blk]);
-        float4 w0a, w0b, w1a, w1b;
-        decode_q3g_8_blk_f(wp0 + blk * 3u, w_off, sh, two_w, w0a, w0b);
-        decode_q3g_8_blk_f(wp1 + blk * 3u, w_off, sh, two_w, w1a, w1b);
+        half4 w0a, w0b, w1a, w1b;
+        decode_q3g_8_blk_h(wp0 + blk * 3u, w_off, sh, two_w, w0a, w0b);
+        decode_q3g_8_blk_h(wp1 + blk * 3u, w_off, sh, two_w, w1a, w1b);
         #pragma unroll
         for (uint c = 0u; c < CNT; ++c) {
-            device const bfloat* hp = H_h + ulong(pids[c]) * K + k;
-            float4 h0 = float4(*reinterpret_cast<device const bfloat4*>(hp + 0u));
-            float4 h1 = float4(*reinterpret_cast<device const bfloat4*>(hp + 4u));
-            a0[c] += (dot(h0, w0a) + dot(h1, w0b)) * sc0;
-            a1[c] += (dot(h0, w1a) + dot(h1, w1b)) * sc1;
+            device const half* hp = H_h + ulong(pids[c]) * K + k;
+            half4 h0 = *reinterpret_cast<device const half4*>(hp + 0u);
+            half4 h1 = *reinterpret_cast<device const half4*>(hp + 4u);
+            a0[c] += float(dot(h0, w0a) + dot(h1, w0b)) * sc0;
+            a1[c] += float(dot(h0, w1a) + dot(h1, w1b)) * sc1;
         }
     }
     #pragma unroll
@@ -801,7 +802,7 @@ inline void qh3_w2_dedup_tile(
 }
 
 kernel void qh3_moe_w2_dedup(
-    device const bfloat*   H_h   [[buffer(0)]],
+    device const half*     H_h   [[buffer(0)]],
     device const uint*     W2    [[buffer(1)]],
     device const half*     S2    [[buffer(2)]],
     device const DedupExp* dedup [[buffer(3)]],

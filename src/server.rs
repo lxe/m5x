@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::ffi::M5xEngine;
-use crate::generate::{GenParams, run_generation_with_ready};
+use crate::generate::{GenParams, build_shadow_views, run_generation_with_ready};
 use crate::tekken::{
     ChatMessage, ChatToolCall, MistralStreamParser, ReasoningEffort, StreamDelta, TOK_EOS,
     TekkenTokenizer, encode_chat_v15,
@@ -240,7 +240,7 @@ enum GenEvent {
 fn spawn_generation_stream(
     st: Arc<ServerState>,
     prompt_ids: Vec<i32>,
-    params: GenParams,
+    mut params: GenParams,
     req_id: String,
 ) -> mpsc::UnboundedReceiver<GenEvent> {
     let (tx, rx) = mpsc::unbounded_channel::<GenEvent>();
@@ -262,6 +262,9 @@ fn spawn_generation_stream(
         let mut recent: VecDeque<Instant> = VecDeque::with_capacity(64);
         let mut dec_count = 0u64;
 
+        if params.shadow_views.is_empty() && params.use_ngram {
+            params.shadow_views = build_shadow_views(&tok, &prompt_ids);
+        }
         let (out_ids, stats) = run_generation_with_ready(
             &mut eng,
             &prompt_ids,
@@ -386,6 +389,7 @@ async fn chat_completions_handler(
         use_ngram: true,
         use_prefix_cache: true,
         mtp_steps: st.default_mtp_steps,
+        shadow_views: Vec::new(),
     };
 
     let req_id = st.next_req_id("chatcmpl");
@@ -565,6 +569,7 @@ async fn responses_handler(
         use_ngram: true,
         use_prefix_cache: true,
         mtp_steps: st.default_mtp_steps,
+        shadow_views: Vec::new(),
     };
 
     let req_id = st.next_req_id("resp");
@@ -746,6 +751,7 @@ async fn anthropic_messages_handler(
         use_ngram: true,
         use_prefix_cache: true,
         mtp_steps: st.default_mtp_steps,
+        shadow_views: Vec::new(),
     };
 
     let req_id = st.next_req_id("msg");

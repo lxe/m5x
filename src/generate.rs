@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::ffi::M5xEngine;
-use crate::tekken::TOK_EOS;
+use crate::tekken::{TOK_END_AVAILABLE_TOOLS, TOK_END_SYSTEM_PROMPT, TOK_EOS};
 
 #[derive(Debug, Clone)]
 pub struct GenParams {
@@ -20,6 +20,7 @@ pub struct GenParams {
     pub use_ngram: bool,
     pub use_prefix_cache: bool,
     pub mtp_steps: u32,
+    pub shadow_views: Vec<Vec<i32>>,
 }
 
 impl Default for GenParams {
@@ -35,8 +36,47 @@ impl Default for GenParams {
             use_ngram: true,
             use_prefix_cache: true,
             mtp_steps: 3,
+            shadow_views: Vec::new(),
         }
     }
+}
+
+/// Build lazy shadow token views (JSON-escaped, `+`-prefixed diff, space-prefixed diff)
+/// when prompt has enough tokens (>= 128) so agentic write/edit tool calls hit verbatim copies!
+pub fn build_shadow_views(tok: &crate::tekken::TekkenTokenizer, prompt_ids: &[i32]) -> Vec<Vec<i32>> {
+    if prompt_ids.len() < 128 {
+        return Vec::new();
+    }
+    // Cap shadow view construction to the last 8192 prompt tokens to keep build < 3 ms
+    let slice = if prompt_ids.len() > 8192 {
+        &prompt_ids[prompt_ids.len() - 8192..]
+    } else {
+        prompt_ids
+    };
+    let text = tok.decode_tokens(slice, true);
+    if text.len() < 128 {
+        return Vec::new();
+    }
+    // 1. JSON-escaped view (matches write_file/edit JSON string arguments!)
+    let mut json_esc = String::with_capacity(text.len() + text.len() / 8);
+    for ch in text.chars() {
+        match ch {
+            '"' => json_esc.push_str("\\\""),
+            '\\' => json_esc.push_str("\\\\"),
+            '\n' => json_esc.push_str("\\n"),
+            '\r' => json_esc.push_str("\\r"),
+            '\t' => json_esc.push_str("\\t"),
+            c => json_esc.push(c),
+        }
+    }
+    // 2. Unified-diff `+` line-prefixed view
+    let mut plus_diff = String::with_capacity(text.len() + text.len() / 16);
+    for line in text.split('\n') {
+        plus_diff.push('+');
+        plus_diff.push_str(line);
+        plus_diff.push('\n');
+    }
+    vec![tok.encode_text(&json_esc), tok.encode_text(&plus_diff)]
 }
 
 #[derive(Debug, Default, Clone)]
@@ -78,71 +118,197 @@ impl GenStats {
     }
 }
 
-/// Fast longest-suffix 4-slot context copy drafter (O(1) lookup, finds verbatim code/edit repeats).
+/// True O(N) Suffix Automaton with Shadow Views (raw + JSON-escaped + diff-prefixed)
+/// for exact longest-suffix verbatim copy drafting (up to 31 tokens for wide NAX verify!).
+#[derive(Clone)]
+struct SamState {
+    len: usize,
+    link: i32,
+    last_pos: usize, // most recent end position in `corpus`
+    prev_pos: usize, // second-most-recent end position (so live self-tail never masks prompt/shadow match!)
+    next: HashMap<i32, usize>,
+}
+
 struct NgramIndex {
-    table: HashMap<(i32, i32, i32), [u32; 4]>,
+    corpus: Vec<i32>,
+    states: Vec<SamState>,
+    last: usize,
+    raw_len: usize,
 }
 
 impl NgramIndex {
     fn new(cap: usize) -> Self {
+        let mut states = Vec::with_capacity(cap.saturating_mul(2).max(64));
+        states.push(SamState {
+            len: 0,
+            link: -1,
+            last_pos: 0,
+            prev_pos: usize::MAX,
+            next: HashMap::new(),
+        });
         Self {
-            table: HashMap::with_capacity(cap),
+            corpus: Vec::with_capacity(cap),
+            states,
+            last: 0,
+            raw_len: 0,
+        }
+    }
+
+    fn push_one(&mut self, tok: i32, is_raw: bool) {
+        let pos = self.corpus.len();
+        self.corpus.push(tok);
+        if is_raw {
+            self.raw_len = pos + 1;
+        }
+        let cur = self.states.len();
+        self.states.push(SamState {
+            len: self.states[self.last].len + 1,
+            link: 0,
+            last_pos: pos,
+            prev_pos: usize::MAX,
+            next: HashMap::new(),
+        });
+        let mut p = self.last as i32;
+        while p != -1 {
+            let pu = p as usize;
+            if self.states[pu].next.contains_key(&tok) {
+                break;
+            }
+            self.states[pu].next.insert(tok, cur);
+            p = self.states[pu].link;
+        }
+        if p == -1 {
+            self.states[cur].link = 0;
+        } else {
+            let pu = p as usize;
+            let q = self.states[pu].next[&tok];
+            if self.states[pu].len + 1 == self.states[q].len {
+                self.states[cur].link = q as i32;
+            } else {
+                let clone = self.states.len();
+                let mut cloned = self.states[q].clone();
+                cloned.len = self.states[pu].len + 1;
+                self.states.push(cloned);
+                let mut pp = p;
+                while pp != -1 {
+                    let ppu = pp as usize;
+                    if self.states[ppu].next.get(&tok).copied() == Some(q) {
+                        self.states[ppu].next.insert(tok, clone);
+                        pp = self.states[ppu].link;
+                    } else {
+                        break;
+                    }
+                }
+                self.states[q].link = clone as i32;
+                self.states[cur].link = clone as i32;
+            }
+        }
+        // Propagate most recent end-position up a bounded suffix-link chain (fast O(1) amortized)
+        let mut up = self.states[cur].link;
+        let mut hops = 0u32;
+        while up > 0 && hops < 24 {
+            let uu = up as usize;
+            let old_p = self.states[uu].last_pos;
+            if old_p != pos {
+                self.states[uu].prev_pos = old_p;
+                self.states[uu].last_pos = pos;
+            }
+            up = self.states[uu].link;
+            hops += 1;
+        }
+        self.last = cur;
+    }
+
+    fn ingest_shadow(&mut self, views: &[Vec<i32>]) {
+        for v in views {
+            if v.len() < 4 { continue; }
+            self.push_one(i32::MAX, false);
+            for &t in v {
+                self.push_one(t, false);
+            }
+        }
+        if !views.is_empty() {
+            self.push_one(i32::MAX, false);
         }
     }
 
     fn ingest(&mut self, seq: &[i32], start: usize) {
-        let s = start.max(2);
-        for i in s..seq.len() {
-            let key = (seq[i - 2], seq[i - 1], seq[i]);
-            let pos = (i + 1) as u32; // 1-based so 0 = empty
-            self.table
-                .entry(key)
-                .and_modify(|slots| {
-                    slots[3] = slots[2];
-                    slots[2] = slots[1];
-                    slots[1] = slots[0];
-                    slots[0] = pos;
-                })
-                .or_insert([pos, 0, 0, 0]);
+        for &t in &seq[start.min(seq.len())..] {
+            self.push_one(t, true);
         }
     }
 
-    /// Look up best continuation after `seq.last()` by longest backward suffix match.
-    /// Returns `(match_len, copied_tokens)`.
+    /// Find longest suffix match of `seq` in the SAM (raw + shadow views), returning `(match_len, continuation)`.
     fn lookup_scored(&self, seq: &[i32], max_len: usize) -> (usize, Vec<i32>) {
-        if seq.len() < 4 || max_len == 0 {
+        if seq.len() < 4 || max_len == 0 || self.corpus.len() < 4 {
             return (0, Vec::new());
         }
-        let n = seq.len();
-        let key = (seq[n - 3], seq[n - 2], seq[n - 1]);
-        let Some(&slots) = self.table.get(&key) else {
-            return (0, Vec::new());
-        };
+        // Walk backwards from tail (up to 64 tokens) to find the longest suffix present with a valid continuation!
+        let max_probe = seq.len().min(64);
+        let tail = &seq[seq.len() - max_probe..];
         let mut best_match = 0usize;
         let mut best_pos = 0usize;
-        for &raw in &slots {
-            if raw == 0 { break; }
-            let pos = (raw - 1) as usize;
-            if pos + 1 >= n { continue; }
-            let mut m = 3usize;
-            let lim = pos.min(n - 1).min(31);
-            while m <= lim && seq[pos - m] == seq[n - 1 - m] {
-                m += 1;
+
+        // Try longest suffixes first: walk from start offset `s` to end of `tail`
+        // Even faster: run SAM forward over `tail` tracking matched state & len at the final token!
+        let mut st = 0usize;
+        let mut mlen = 0usize;
+        for &tok in tail {
+            while st != 0 && !self.states[st].next.contains_key(&tok) {
+                st = self.states[st].link as usize;
+                mlen = self.states[st].len;
             }
-            if m > best_match {
-                best_match = m;
-                best_pos = pos;
+            if let Some(&nxt) = self.states[st].next.get(&tok) {
+                st = nxt;
+                mlen += 1;
+            } else {
+                st = 0;
+                mlen = 0;
+            }
+        }
+        // Walk suffix links from `st` until we find a state whose `last_pos` has a valid continuation (not self-tail, not sentinel!)
+        let mut cur = st as i32;
+        while cur > 0 {
+            let cu = cur as usize;
+            let eff_len = mlen.min(self.states[cu].len);
+            if eff_len < 3 { break; }
+            let cand = if self.states[cu].last_pos + 1 == self.raw_len {
+                self.states[cu].prev_pos
+            } else {
+                self.states[cu].last_pos
+            };
+            if cand != usize::MAX
+                && cand + 1 < self.corpus.len()
+                && self.corpus[cand + 1] != i32::MAX
+                && (cand + 1 != self.raw_len)
+            {
+                best_match = eff_len;
+                best_pos = cand;
+                break;
+            }
+            cur = self.states[cu].link;
+            if cur > 0 {
+                mlen = self.states[cur as usize].len;
             }
         }
         if best_match >= 3 {
-            let avail = (n - 1 - best_pos).min(max_len);
-            return (best_match, seq[best_pos + 1..best_pos + 1 + avail].to_vec());
+            let mut out = Vec::with_capacity(max_len);
+            let mut p = best_pos + 1;
+            while p < self.corpus.len() && out.len() < max_len {
+                let t = self.corpus[p];
+                if t == i32::MAX { break; }
+                // Stop if we hit the live generation boundary
+                if p == self.raw_len { break; }
+                out.push(t);
+                p += 1;
+            }
+            if !out.is_empty() {
+                return (best_match, out);
+            }
         }
         (0, Vec::new())
     }
-
 }
-
 
 #[inline]
 fn next_u01(state: &mut u64) -> f32 {
@@ -284,7 +450,14 @@ where
     }
 
     let greedy = params.temperature <= 1e-5;
+    let gpu_gumbel = !greedy && params.top_p >= 0.9999;
+    let gpu_fast_path = greedy || gpu_gumbel;
     let use_mtp = params.use_mtp && eng.has_mtp();
+    if gpu_gumbel {
+        eng.set_gpu_sampler(params.temperature, params.min_p, params.seed);
+    } else {
+        eng.set_gpu_sampler(0.0, 0.0, 0);
+    }
 
     let mut rng_state = params.seed.wrapping_add(0x9E3779B97F4A7C15);
 
@@ -307,9 +480,28 @@ where
     // (or only enable MTP if mtp_seeded || cached_len == 0).
     let active_mtp = use_mtp && (cached_len == 0 || mtp_seeded);
 
+    // Multi-anchor prompt-boundary checkpoint: pin a snapshot right after [/AVAILABLE_TOOLS]
+    // (or [/SYSTEM_PROMPT]) so divergent conversations, retries, and parallel subagents share
+    // instant TTFT on the system+tools prefix!
+    let sys_anchor: Option<u32> = if params.use_prefix_cache && cached_len < total_prompt {
+        prompt_ids
+            .iter()
+            .rposition(|&t| t == TOK_END_AVAILABLE_TOOLS)
+            .or_else(|| prompt_ids.iter().rposition(|&t| t == TOK_END_SYSTEM_PROMPT))
+            .map(|i| (i + 1) as u32)
+            .filter(|&a| a > cached_len && a >= 64 && a + 16 < total_prompt)
+    } else {
+        None
+    };
+
     let mut first_tok: i32 = TOK_EOS;
     while pos < total_prompt {
-        let end = (pos + chunk_cap).min(total_prompt);
+        let mut end = (pos + chunk_cap).min(total_prompt);
+        if let Some(a) = sys_anchor {
+            if pos < a && a < end {
+                end = a;
+            }
+        }
         let is_last_chunk = end == total_prompt;
         let slice = &prompt_ids[pos as usize..end as usize];
         let (tok, _gpu_ms) = eng.forward(
@@ -317,7 +509,7 @@ where
             pos,
             false,
             false,
-            greedy || !is_last_chunk,
+            gpu_fast_path || !is_last_chunk,
         );
 
         // Maintain MTP KV cache completeness across prefill chunks!
@@ -336,8 +528,12 @@ where
             }
         }
 
+        if sys_anchor == Some(end) {
+            eng.save_snapshot(&prompt_ids[..end as usize], active_mtp && mtp_seeded, true);
+        }
+
         if is_last_chunk {
-            first_tok = if greedy {
+            first_tok = if gpu_fast_path {
                 tok
             } else {
                 eng.sample_logits(0, params.temperature, params.top_p, params.min_p, &mut rng_state)
@@ -367,13 +563,17 @@ where
     stats.verify_steps = 1;
 
     if first_tok == TOK_EOS || !on_token(first_tok) || params.max_tokens == 1 {
+        eng.set_gpu_sampler(0.0, 0.0, 0);
         stats.decode_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
         return (generated, stats);
     }
 
     let mut ngram = NgramIndex::new(prompt_ids.len() + 256);
     if params.use_ngram {
-        ngram.ingest(&seq, 2);
+        if !params.shadow_views.is_empty() {
+            ngram.ingest_shadow(&params.shadow_views);
+        }
+        ngram.ingest(&seq, 0);
     }
 
     // Online-calibrated monotone EMA verify-latency cost model (ms for M=1..12)
@@ -408,12 +608,17 @@ where
             };
             let k_want = adapt_k.min((rem - 1) as u32).min(8);
 
-            let (drafts, n_acc_drafts, bonus_tok, used_ngram) = if greedy {
+            let (drafts, n_acc_drafts, bonus_tok, used_ngram) = if gpu_fast_path {
                 // 1. Check confidence-gated suffix/n-gram copy drafter first if cursor-locked or strong match!
                 let ng_cand = if params.use_ngram {
-                    let max_ng = 11.min(rem - 1);
-                    let (mlen, ng) = ngram.lookup_scored(&seq, max_ng);
-                    if (mlen >= 6 && ng.len() >= 4) || (copy_lock > 0 && ng.len() >= 4) {
+                    let max_ng = 31.min(rem - 1);
+                    let (mlen, mut ng) = ngram.lookup_scored(&seq, max_ng);
+                    // Wide verify (12..31 drafts -> NAX M=13..32!) only on ultra-high-confidence verbatim copies!
+                    let allow_wide = greedy && ((mlen >= 10 && ng.len() >= 12) || (copy_lock > 0 && mlen >= 6 && ng.len() >= 12));
+                    if !allow_wide && ng.len() > 11 {
+                        ng.truncate(11);
+                    }
+                    if (greedy && ((mlen >= 6 && ng.len() >= 4) || (copy_lock > 0 && ng.len() >= 4))) || (gpu_gumbel && mlen >= 10 && ng.len() >= 6) {
                         Some(ng)
                     } else {
                         None
@@ -441,7 +646,7 @@ where
                     };
 
                     // Also check if n-gram agrees on first 2 MTP tokens & extends further!
-                    let ng_ext = if params.use_ngram && mtp_drafts.len() >= 2 {
+                    let ng_ext = if greedy && params.use_ngram && mtp_drafts.len() >= 2 {
                         let (mlen, ng) = ngram.lookup_scored(&seq, 11.min(rem - 1));
                         if ng.len() > mtp_drafts.len()
                             && ng[0] == mtp_drafts[0]
@@ -481,7 +686,7 @@ where
                     }
                 };
 
-                let k_eff = drafts.len().min(11).min(rem - 1);
+                let k_eff = drafts.len().min(31).min(rem - 1);
                 let mut verify_in = Vec::with_capacity(1 + k_eff);
                 verify_in.push(last_tok);
                 verify_in.extend_from_slice(&drafts[..k_eff]);
@@ -491,7 +696,7 @@ where
                 stats.verify_steps += 1;
 
                 // Update monotone EMA verify-latency curve!
-                if v_ms > 1.0 && v_ms < 250.0 {
+                if m_ver <= 12 && v_ms > 1.0 && v_ms < 250.0 {
                     ema_fwd[m_ver] = 0.80 * ema_fwd[m_ver] + 0.20 * v_ms;
                     for j in (m_ver + 1)..=12 {
                         if ema_fwd[j] < ema_fwd[j - 1] + 0.6 {
@@ -629,7 +834,7 @@ where
                 stats.generated_tokens += 1;
                 last_tok = bonus_tok;
                 if params.use_ngram {
-                    ngram.ingest(&seq, seq.len().saturating_sub(n_acc_drafts + 3));
+                    ngram.ingest(&seq, seq.len().saturating_sub(n_acc_drafts + 1));
                 }
                 if bonus_tok == TOK_EOS || !on_token(bonus_tok) || generated.len() >= params.max_tokens as usize {
                     stop = true;
@@ -640,7 +845,7 @@ where
                 .min((eng.max_seq_len.saturating_sub(cur_pos + 1)) as usize);
 
             // Fused 1-CB commit + MTP KV ingest + hidden seed + next GPU-chained draft!
-            if !stop && greedy && rem_after >= 2 && copy_lock == 0 {
+            if !stop && gpu_fast_path && rem_after >= 2 && copy_lock == 0 {
                 let next_k: u32 = if ema_acc >= 4.2 {
                     (base_k + 2).min(8)
                 } else if ema_acc >= 3.0 {
@@ -673,9 +878,9 @@ where
             }
         } else {
             // Exact M=1 decode (used for T > 0 sampling or --no-mtp)
-            let (tok, _gpu_ms) = eng.forward(&[last_tok], cur_pos, false, false, greedy);
+            let (tok, _gpu_ms) = eng.forward(&[last_tok], cur_pos, false, false, gpu_fast_path);
             stats.verify_steps += 1;
-            let next_tok = if greedy {
+            let next_tok = if gpu_fast_path {
                 tok
             } else {
                 eng.sample_logits(0, params.temperature, params.top_p, params.min_p, &mut rng_state)
@@ -691,6 +896,7 @@ where
         }
     }
 
+    eng.set_gpu_sampler(0.0, 0.0, 0);
     stats.decode_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
     // Save end-of-turn prefix snapshot (for tokens already committed to GDP + DSA KV = cur_pos)
     // so multi-turn follow-ups hit instant prefix cache!

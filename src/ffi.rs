@@ -59,6 +59,7 @@ struct RawConfig {
     head_quant_mode: u32,
     moe_quant_mode: u32,
     swift_thresh: f32,
+    kv_int8: bool,
     enable_profile: bool,
     shortlist_ids: *const i32,
     shortlist_len: u32,
@@ -143,6 +144,7 @@ unsafe extern "C" {
         out_conf: *mut f32,
         gpu_ms_out: *mut f64,
     );
+    fn m5x_set_gpu_sampler(eng: *mut RawEngine, temperature: f32, min_p: f32, seed: u64);
     fn m5x_sample_logits(
         eng: *mut RawEngine,
         slot: u32,
@@ -178,6 +180,7 @@ pub struct EngineOptions {
     pub head_quant_mode: u32,
     pub moe_quant_mode: u32,
     pub swift_thresh: f32,
+    pub kv_int8: bool,
     pub enable_profile: bool,
 }
 
@@ -265,6 +268,7 @@ impl M5xEngine {
             head_quant_mode: opts.head_quant_mode,
             moe_quant_mode: opts.moe_quant_mode,
             swift_thresh: opts.swift_thresh,
+            kv_int8: opts.kv_int8,
             enable_profile: opts.enable_profile,
             shortlist_ids: sl_ptr,
             shortlist_len: sl_len,
@@ -433,6 +437,10 @@ impl M5xEngine {
             );
         }
         (drafts, conf, gpu_ms)
+    }
+
+    pub fn set_gpu_sampler(&mut self, temperature: f32, min_p: f32, seed: u64) {
+        unsafe { m5x_set_gpu_sampler(self.ptr, temperature, min_p, seed) }
     }
 
     pub fn sample_logits(

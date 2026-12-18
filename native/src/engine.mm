@@ -33,11 +33,17 @@ struct GatherParams     { uint32_t V_short, K; };
 struct DedupExp         { uint32_t exp_id, count, tok_ids[12]; float weights[12]; uint32_t pair_ids[12]; };
 struct MoeTile          { uint32_t exp_id, start_pair, count, m_off; };
 
+struct GumbelParams {
+    uint32_t V, M;
+    float    inv_T, minp_delta;
+    uint32_t seed_lo, seed_hi, base_pos, use_sl;
+};
 struct DenseWeight {
     uint32_t N = 0, K = 0;
-    uint32_t mode = 0; // 0=BF16, 1=Q8_0, 2=QH4
+    uint32_t mode = 0; // 0=BF16, 1=Q8_0 (or Q80P if w_lo4!=nil), 2=QH4
     id<MTLBuffer> w = nil;
     id<MTLBuffer> s = nil;
+    id<MTLBuffer> w_lo4 = nil;
 };
 
 struct MoeLayerWeights {
@@ -107,9 +113,12 @@ struct MtpWeights {
 };
 
 struct DsaKVCache {
-    id<MTLBuffer> k_cache = nil;     // [max_seq, 256] BF16
-    id<MTLBuffer> v_cache = nil;     // [max_seq, 256] BF16
-    id<MTLBuffer> idx_k_cache = nil; // [max_seq, 128] BF16
+    id<MTLBuffer> k_cache = nil;     // [max_seq, 256] BF16 or INT8
+    id<MTLBuffer> v_cache = nil;     // [max_seq, 256] BF16 or INT8
+    id<MTLBuffer> idx_k_cache = nil; // [max_seq, 128] BF16 or INT8
+    id<MTLBuffer> k_scale = nil;     // [max_seq] FP16 (when kv_int8)
+    id<MTLBuffer> v_scale = nil;     // [max_seq] FP16 (when kv_int8)
+    id<MTLBuffer> idx_k_scale = nil; // [max_seq] FP16 (when kv_int8)
 };
 
 struct PrefixSnapshot {
@@ -118,10 +127,11 @@ struct PrefixSnapshot {
     bool pinned = false;
     std::vector<float>    gdp_S;    // [n_gdp * H * 64 * 128]
     std::vector<uint16_t> gdp_conv; // [n_gdp * 3 * C_conv]
-    // Note: DSA KV & MTP KV are append-only in-place if the prefix matches from pos 0;
-    // for general multi-conversation prefix snapshots, we snapshot the exact DSA KV slice up to `len`.
-    std::vector<std::vector<uint16_t>> dsa_k, dsa_v, dsa_idx_k;
-    std::vector<uint16_t> mtp_k, mtp_v, mtp_idx_k;
+    // Byte-packed DSA & MTP KV slices (2B/elem BF16 or 1B/elem INT8 + FP16 per-token scales)
+    std::vector<std::vector<uint8_t>>  dsa_k, dsa_v, dsa_idx_k;
+    std::vector<std::vector<uint16_t>> dsa_k_sc, dsa_v_sc, dsa_idx_k_sc;
+    std::vector<uint8_t>  mtp_k, mtp_v, mtp_idx_k;
+    std::vector<uint16_t> mtp_k_sc, mtp_v_sc, mtp_idx_k_sc;
 };
 
 // ----------------------------------------------------------------------------
@@ -238,6 +248,37 @@ static DenseWeight load_dense_stacked(MetalCtx& mtl, const SafetensorsRepo& repo
     }
 }
 
+static DenseWeight load_q80p_head(MetalCtx& mtl, const SafetensorsRepo& repo, const std::string& name, uint32_t N, uint32_t K) {
+    DenseWeight dw; dw.N = N; dw.K = K; dw.mode = 1u;
+    const size_t raw_bytes = size_t(N) * K * 2ULL;
+    @autoreleasepool {
+        id<MTLBuffer> stg = mtl.alloc_staging(raw_bytes);
+        if (!repo.read_tensor(name, [stg contents], raw_bytes)) {
+            std::fprintf(stderr, "[m5x] Failed reading Q80P head tensor %s\n", name.c_str());
+            std::abort();
+        }
+        dw.w     = mtl.alloc_private_ro(size_t(N) * (K / 2u));
+        dw.w_lo4 = mtl.alloc_private_ro(size_t(N) * (K / 2u));
+        dw.s     = mtl.alloc_private_ro(size_t(N) * (K / 32u) * 2u);
+        const uint32_t chunk_r = 32768u;
+        for (uint32_t r0 = 0; r0 < N; r0 += chunk_r) {
+            uint32_t rc = std::min(chunk_r, N - r0);
+            GemmParams QP{1u, rc, K, 0u};
+            id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            mtl.set_pso(enc, PSO_quantize_bf16_to_q80p);
+            mtl.set_buf(enc, stg,      size_t(r0) * K * 2ULL, 0);
+            mtl.set_buf(enc, dw.w,     size_t(r0) * (K / 2u), 1);
+            mtl.set_buf(enc, dw.w_lo4, size_t(r0) * (K / 2u), 2);
+            mtl.set_buf(enc, dw.s,     size_t(r0) * (K / 32u) * 2u, 3);
+            mtl.set_bytes(enc, &QP, sizeof(QP), 4);
+            mtl.disp_tg(enc, MTLSizeMake(K / 32u, rc, 1), MTLSizeMake(32, 1, 1));
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+    }
+    return dw;
+}
+
 static void load_mxfp4_expert_tensor(
     MetalCtx& mtl, const SafetensorsRepo& repo,
     const std::string& prefix, const std::string& suffix,
@@ -275,7 +316,9 @@ static void load_mxfp4_expert_tensor(
             for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
                 uint32_t ec = std::min(chunk_e, E - e0);
                 uint32_t rows = ec * N;
-                GemmParams QP{1u, rows, K, 0u};
+                static float g_q3_gain = [](){ const char* e = std::getenv("M5X_QH3_GAIN"); return e ? std::strtof(e, nullptr) : 1.0f; }();
+                uint32_t g_bits = 0u; std::memcpy(&g_bits, &g_q3_gain, 4);
+                GemmParams QP{1u, rows, K, g_bits};
                 id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 mtl.set_pso(enc, PSO_quantize_mxfp4_to_qh3);
@@ -297,7 +340,9 @@ static void load_mxfp4_expert_tensor(
             for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
                 uint32_t ec = std::min(chunk_e, E - e0);
                 uint32_t rows = ec * N;
-                GemmParams QP{1u, rows, K, 0u};
+                static float g_q2_gain = [](){ const char* e = std::getenv("M5X_QH2_GAIN"); return e ? std::strtof(e, nullptr) : 1.0f; }();
+                uint32_t g_bits = 0u; std::memcpy(&g_bits, &g_q2_gain, 4);
+                GemmParams QP{1u, rows, K, g_bits};
                 id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 mtl.set_pso(enc, PSO_quantize_mxfp4_to_qh2);
@@ -346,9 +391,11 @@ struct M5xEngine {
     uint32_t max_seq = 65536, max_chunk = 2048;
     uint32_t dense_quant = 0, head_quant = 0, moe_quant = 0;
     float    swift_thresh = 0.0f;
+    bool     kv_int8 = false;
+    bool     use_nax_dsa = true;
     bool     enable_profile = false;
     uint32_t n_gdp_layers = 0, n_dsa_layers = 0;
-    uint32_t max_spec_M = 12;
+    uint32_t max_spec_M = 32;
 
     // Weights
     id<MTLBuffer> tok_embeddings = nil;
@@ -432,6 +479,17 @@ struct M5xEngine {
     id<MTLBuffer> mtp_chain_tok = nil;  // [16] int32 (Shared, GPU-chained draft tok)
     id<MTLBuffer> draft_ids_buf = nil;  // [16] int32 (Shared)
     id<MTLBuffer> draft_conf_buf = nil; // [16] FP32 (Shared)
+    id<MTLBuffer> mtp_state_buf  = nil; // [16] uint32 (Shared: ind_head[3], active, cum_conf, tau)
+    id<MTLBuffer> q80p_xsum_buf  = nil; // [12, K/32] FP32
+    id<MTLBuffer> q80p_xabs_buf  = nil; // [12, K/32] FP32
+    id<MTLBuffer> tg_lb_buf      = nil; // [12, max_head_tgs] FP32
+
+    // On-GPU Coupled Gumbel-Max + min_p sampler config
+    bool     gumbel_active = false;
+    float    gumbel_inv_T  = 1.0f;
+    float    gumbel_minp_delta = -1e29f;
+    uint32_t gumbel_seed_lo = 0u;
+    uint32_t gumbel_seed_hi = 0u;
 
     // Snapshots & Profile
     std::vector<m5x::PrefixSnapshot> snapshots;
@@ -531,7 +589,7 @@ struct M5xEngine {
                          uint32_t M, bool allow_swift) {
         if (moe.moe_mode != 0u) {
             m5x::NormParams hp{M, moe_latent, 0.0f, 0u};
-            mtl.set_pso(enc, m5x::PSO_hadamard32_bf16);
+            mtl.set_pso(enc, m5x::PSO_hadamard32_bf16_to_f16);
             mtl.set_buf(enc, moe_z_in, 0, 0);
             mtl.set_buf(enc, moe_z_inh, 0, 1);
             mtl.set_bytes(enc, &hp, sizeof(hp), 2);
@@ -610,7 +668,7 @@ struct M5xEngine {
         if (moe.moe_mode != 0u) {
             const uint32_t num_pairs = M * moe_topk;
             m5x::NormParams hp{num_pairs, moe_H, 0.0f, 0u};
-            mtl.set_pso(enc, m5x::PSO_hadamard32_bf16);
+            mtl.set_pso(enc, m5x::PSO_hadamard32_bf16_to_f16);
             mtl.set_buf(enc, moe_H_buf, 0, 0);
             mtl.set_buf(enc, moe_H_hbuf, 0, 1);
             mtl.set_bytes(enc, &hp, sizeof(hp), 2);
@@ -697,18 +755,21 @@ struct M5xEngine {
         uint32_t M, uint32_t start_pos,
         const m5x::MoeLayerWeights* sc_moe = nullptr,
         id<MTLBuffer> sc_plain = nil, id<MTLBuffer> sc_h32 = nil,
-        bool sc_allow_swift = true
+        bool sc_allow_swift = true,
+        bool kv_only = false,
+        uint32_t reuse_extra_k = 0u
     ) {
         const uint32_t q_dim = n_heads * head_dim;
         const uint32_t kv_dim = head_dim;
         const uint32_t seq_len = start_pos + M;
-        const bool need_sparse = has_indexer && (seq_len > dsa_topk);
+        const bool need_sparse = !kv_only && has_indexer && (seq_len > dsa_topk);
+        const bool run_idx_search = need_sparse && (reuse_extra_k == 0u);
 
         // Slot 1: QKV + idx_wk_w + idx_q_norm (+ optional Shortcut MoE gate_w & down_proj)
         dispatch_dense(enc, wqkv, x_plain, x_h32, dsa_qkv_buf, M);
         if (has_indexer) {
             dispatch_bf16_small(enc, idx_wk_w, dsa_idx_D + dsa_idx_H, D, x_plain, idx_wk_buf, M);
-            if (need_sparse) {
+            if (run_idx_search) {
                 m5x::NormParams np{M, D, dsa_idx_eps, (idx_wq_b.mode == 2) ? 1u : 0u};
                 mtl.set_pso(enc, m5x::PSO_layernorm_bf16);
                 mtl.set_buf(enc, x_plain, 0, 0);
@@ -726,44 +787,83 @@ struct M5xEngine {
         // Slot 2: dsa_kv_write + idx_k_norm_write + idx_wq_b (+ optional Shortcut MoE H32 & router select)
         {
             m5x::DsaKvParams kp{M, q_dim, kv_dim, start_pos};
-            mtl.set_pso(enc, m5x::PSO_dsa_kv_write);
-            mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
-            mtl.set_buf(enc, kv.k_cache, 0, 1);
-            mtl.set_buf(enc, kv.v_cache, 0, 2);
-            mtl.set_bytes(enc, &kp, sizeof(kp), 3);
+            if (kv_int8) {
+                mtl.set_pso(enc, m5x::PSO_dsa_kv_write_i8);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_bytes(enc, &kp, sizeof(kp), 5);
+            } else {
+                mtl.set_pso(enc, m5x::PSO_dsa_kv_write);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_bytes(enc, &kp, sizeof(kp), 3);
+            }
             mtl.disp_tg(enc, MTLSizeMake(M, 1, 1), MTLSizeMake(64, 1, 1));
         }
         if (has_indexer) {
             m5x::DsaIdxParams ip{M, dsa_idx_H, dsa_idx_D, seq_len, start_pos, dsa_topk,
                                  1.0f / std::sqrt(float(dsa_idx_D * dsa_idx_H)), M > 12u ? 1u : 0u};
-            mtl.set_pso(enc, m5x::PSO_dsa_idx_k_norm_write);
-            mtl.set_buf(enc, idx_wk_buf, 0, 0);
-            mtl.set_buf(enc, idx_k_norm_w, 0, 1);
-            mtl.set_buf(enc, idx_k_norm_b, 0, 2);
-            mtl.set_buf(enc, kv.idx_k_cache, 0, 3);
-            mtl.set_bytes(enc, &ip, sizeof(ip), 4);
-            mtl.set_bytes(enc, &dsa_idx_eps, sizeof(float), 5);
+            if (kv_int8) {
+                mtl.set_pso(enc, m5x::PSO_dsa_idx_k_norm_write_i8);
+                mtl.set_buf(enc, idx_wk_buf, 0, 0);
+                mtl.set_buf(enc, idx_k_norm_w, 0, 1);
+                mtl.set_buf(enc, idx_k_norm_b, 0, 2);
+                mtl.set_buf(enc, kv.idx_k_cache, 0, 3);
+                mtl.set_buf(enc, kv.idx_k_scale, 0, 4);
+                mtl.set_bytes(enc, &ip, sizeof(ip), 5);
+                mtl.set_bytes(enc, &dsa_idx_eps, sizeof(float), 6);
+            } else {
+                mtl.set_pso(enc, m5x::PSO_dsa_idx_k_norm_write);
+                mtl.set_buf(enc, idx_wk_buf, 0, 0);
+                mtl.set_buf(enc, idx_k_norm_w, 0, 1);
+                mtl.set_buf(enc, idx_k_norm_b, 0, 2);
+                mtl.set_buf(enc, kv.idx_k_cache, 0, 3);
+                mtl.set_bytes(enc, &ip, sizeof(ip), 4);
+                mtl.set_bytes(enc, &dsa_idx_eps, sizeof(float), 5);
+            }
             mtl.disp_tg(enc, MTLSizeMake(M, 1, 1), MTLSizeMake(32, 1, 1));
-            if (need_sparse) {
+            if (run_idx_search) {
                 dispatch_dense(enc, idx_wq_b, idx_qn_buf, idx_qnh_buf, idx_q_buf, M);
+            } else if (need_sparse && reuse_extra_k > 0u) {
+                uint32_t ap_pos[2] = {dsa_topk + reuse_extra_k - 1u, start_pos};
+                mtl.set_pso(enc, m5x::PSO_append_idx_topk_pos);
+                mtl.set_buf(enc, idx_topk, 0, 0);
+                mtl.set_bytes(enc, ap_pos, sizeof(ap_pos), 1);
+                mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
             }
         }
         if (sc_moe) moe_stage_route(enc, *sc_moe, M, sc_allow_swift);
         mtl.barrier(enc);
+        if (kv_only) return;
 
-        if (need_sparse) {
+        if (run_idx_search) {
             const uint32_t score_batch = 32u;
             for (uint32_t m0 = 0; m0 < M; m0 += score_batch) {
                 uint32_t mc = std::min(score_batch, M - m0);
                 m5x::DsaIdxParams bip{mc, dsa_idx_H, dsa_idx_D, seq_len, start_pos + m0, dsa_topk,
                                       1.0f / std::sqrt(float(dsa_idx_D * dsa_idx_H)), M > 12u ? 1u : 0u};
-                mtl.set_pso(enc, m5x::PSO_dsa_idx_score);
-                mtl.set_buf(enc, idx_q_buf, size_t(m0) * dsa_idx_H * dsa_idx_D * 2u, 0);
-                mtl.set_buf(enc, idx_wk_buf, size_t(m0) * (dsa_idx_D + dsa_idx_H) * 2u, 1);
-                mtl.set_buf(enc, kv.idx_k_cache, 0, 2);
-                mtl.set_buf(enc, idx_scores, 0, 3);
-                mtl.set_bytes(enc, &bip, sizeof(bip), 4);
-                mtl.disp_tg(enc, MTLSizeMake((seq_len + 3u) / 4u, mc, 1), MTLSizeMake(128, 1, 1));
+                if (kv_int8) {
+                    mtl.set_pso(enc, m5x::PSO_dsa_idx_score_multi_i8);
+                    mtl.set_buf(enc, idx_q_buf, size_t(m0) * dsa_idx_H * dsa_idx_D * 2u, 0);
+                    mtl.set_buf(enc, idx_wk_buf, size_t(m0) * (dsa_idx_D + dsa_idx_H) * 2u, 1);
+                    mtl.set_buf(enc, kv.idx_k_cache, 0, 2);
+                    mtl.set_buf(enc, kv.idx_k_scale, 0, 3);
+                    mtl.set_buf(enc, idx_scores, 0, 4);
+                    mtl.set_bytes(enc, &bip, sizeof(bip), 5);
+                    mtl.disp_tg(enc, MTLSizeMake((seq_len + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
+                } else {
+                    mtl.set_pso(enc, m5x::PSO_dsa_idx_score_multi);
+                    mtl.set_buf(enc, idx_q_buf, size_t(m0) * dsa_idx_H * dsa_idx_D * 2u, 0);
+                    mtl.set_buf(enc, idx_wk_buf, size_t(m0) * (dsa_idx_D + dsa_idx_H) * 2u, 1);
+                    mtl.set_buf(enc, kv.idx_k_cache, 0, 2);
+                    mtl.set_buf(enc, idx_scores, 0, 3);
+                    mtl.set_bytes(enc, &bip, sizeof(bip), 4);
+                    mtl.disp_tg(enc, MTLSizeMake((seq_len + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
+                }
                 mtl.barrier(enc);
 
                 mtl.set_pso(enc, m5x::PSO_dsa_idx_select_topk);
@@ -775,44 +875,77 @@ struct M5xEngine {
             }
         }
 
-        // Slot 3: Split-KV Flash-Decoding (+ optional Shortcut MoE routed w1)
-        uint32_t n_keys_eff = need_sparse ? dsa_topk : seq_len;
+        // Slot 3 & 4: Metal 4.1 NAX Prefill Attention (M >= 13, BF16) OR Split-KV Flash-Decoding (BF16 / INT8)
+        uint32_t eff_topk = dsa_topk + (need_sparse ? reuse_extra_k : 0u);
+        uint32_t n_keys_eff = need_sparse ? eff_topk : seq_len;
         uint32_t n_splits = 1u;
         if (M <= 12u && n_keys_eff >= 128u) {
             uint32_t target = (320u + M * (n_heads / 4u) - 1u) / (M * (n_heads / 4u));
             n_splits = std::clamp<uint32_t>(target, 1u, std::min<uint32_t>(20u, n_keys_eff / 64u));
         }
         m5x::DsaAttnParams ap{
-            M, n_heads, head_dim, seq_len, start_pos, dsa_topk,
+            M, n_heads, head_dim, seq_len, start_pos, eff_topk,
             need_sparse ? 1u : 0u, n_splits,
             1.0f / std::sqrt(float(head_dim)),
             (wo.mode == 2) ? 1u : 0u, 0u, 0u
         };
-        mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv);
-        mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
-        mtl.set_buf(enc, kv.k_cache, 0, 1);
-        mtl.set_buf(enc, kv.v_cache, 0, 2);
-        mtl.set_buf(enc, idx_topk, 0, 3);
-        mtl.set_buf(enc, dsa_part_O, 0, 4);
-        mtl.set_buf(enc, dsa_part_ml, 0, 5);
-        mtl.set_bytes(enc, &ap, sizeof(ap), 6);
-        mtl.disp_tg(enc, MTLSizeMake(n_heads / 4u, n_splits, M), MTLSizeMake(128, 1, 1));
-        if (sc_moe) moe_stage_w1(enc, *sc_moe, M);
-        mtl.barrier(enc);
+        if (!kv_int8 && use_nax_dsa && M >= 13u) {
+            mtl.set_pso(enc, m5x::PSO_dsa_attn_nax_prefill);
+            mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+            mtl.set_buf(enc, kv.k_cache, 0, 1);
+            mtl.set_buf(enc, kv.v_cache, 0, 2);
+            mtl.set_buf(enc, idx_topk, 0, 3);
+            mtl.set_buf(enc, dsa_o_buf, 0, 4);
+            mtl.set_buf(enc, dsa_oh_buf, 0, 5);
+            mtl.set_bytes(enc, &ap, sizeof(ap), 6);
+            mtl.disp_tg(enc, MTLSizeMake((n_heads + 15u) / 16u, M, 1), MTLSizeMake(128, 1, 1));
+            if (sc_moe) moe_stage_w1(enc, *sc_moe, M);
+            mtl.barrier(enc);
+            if (sc_moe) {
+                if (sc_moe->moe_mode != 0u) moe_stage_h32_mid(enc, *sc_moe, M);
+                else moe_stage_w2(enc, *sc_moe, M);
+                mtl.barrier(enc);
+            }
+        } else {
+            if (kv_int8) {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_i8);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_buf(enc, idx_topk, 0, 5);
+                mtl.set_buf(enc, dsa_part_O, 0, 6);
+                mtl.set_buf(enc, dsa_part_ml, 0, 7);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 8);
+            } else {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, idx_topk, 0, 3);
+                mtl.set_buf(enc, dsa_part_O, 0, 4);
+                mtl.set_buf(enc, dsa_part_ml, 0, 5);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 6);
+            }
+            mtl.disp_tg(enc, MTLSizeMake(n_heads / 4u, n_splits, M), MTLSizeMake(128, 1, 1));
+            if (sc_moe) moe_stage_w1(enc, *sc_moe, M);
+            mtl.barrier(enc);
 
-        // Slot 4: Split-KV merge (+ optional Shortcut MoE H32_mid or routed w2)
-        mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_merge);
-        mtl.set_buf(enc, dsa_part_O, 0, 0);
-        mtl.set_buf(enc, dsa_part_ml, 0, 1);
-        mtl.set_buf(enc, dsa_o_buf, 0, 2);
-        mtl.set_buf(enc, dsa_oh_buf, 0, 3);
-        mtl.set_bytes(enc, &ap, sizeof(ap), 4);
-        mtl.disp_tg(enc, MTLSizeMake(n_heads, M, 1), MTLSizeMake(64, 1, 1));
-        if (sc_moe) {
-            if (sc_moe->moe_mode != 0u) moe_stage_h32_mid(enc, *sc_moe, M);
-            else moe_stage_w2(enc, *sc_moe, M);
+            // Slot 4: Split-KV merge (+ optional Shortcut MoE H32_mid or routed w2)
+            mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_merge);
+            mtl.set_buf(enc, dsa_part_O, 0, 0);
+            mtl.set_buf(enc, dsa_part_ml, 0, 1);
+            mtl.set_buf(enc, dsa_o_buf, 0, 2);
+            mtl.set_buf(enc, dsa_oh_buf, 0, 3);
+            mtl.set_bytes(enc, &ap, sizeof(ap), 4);
+            mtl.disp_tg(enc, MTLSizeMake(n_heads, M, 1), MTLSizeMake(64, 1, 1));
+            if (sc_moe) {
+                if (sc_moe->moe_mode != 0u) moe_stage_h32_mid(enc, *sc_moe, M);
+                else moe_stage_w2(enc, *sc_moe, M);
+            }
+            mtl.barrier(enc);
         }
-        mtl.barrier(enc);
 
         // Slot 5: Output projection wo (+ optional Shortcut MoE routed w2 or routed_norm)
         dispatch_dense(enc, wo, dsa_o_buf, dsa_oh_buf, out_buf, M);
@@ -858,7 +991,7 @@ struct M5xEngine {
         // 3. Launch ALL small glue kernels concurrently: hadamard32(z_in) + clamped_relu2(shared) + router select!
         if (moe.moe_mode != 0u) {
             m5x::NormParams hp{M, moe_latent, 0.0f, 0u};
-            mtl.set_pso(enc, m5x::PSO_hadamard32_bf16);
+            mtl.set_pso(enc, (M <= 12u) ? m5x::PSO_hadamard32_bf16_to_f16 : m5x::PSO_hadamard32_bf16);
             mtl.set_buf(enc, moe_z_in, 0, 0);
             mtl.set_buf(enc, moe_z_inh, 0, 1);
             mtl.set_bytes(enc, &hp, sizeof(hp), 2);
@@ -919,7 +1052,7 @@ struct M5xEngine {
 
             if (moe.moe_mode != 0u) {
                 m5x::NormParams hp{moe_topk, moe_H, 0.0f, 0u};
-                mtl.set_pso(enc, m5x::PSO_hadamard32_bf16);
+                mtl.set_pso(enc, m5x::PSO_hadamard32_bf16_to_f16);
                 mtl.set_buf(enc, moe_H_buf, 0, 0);
                 mtl.set_buf(enc, moe_H_hbuf, 0, 1);
                 mtl.set_bytes(enc, &hp, sizeof(hp), 2);
@@ -991,7 +1124,7 @@ struct M5xEngine {
 
             if (moe.moe_mode != 0u) {
                 m5x::NormParams hp{num_pairs, moe_H, 0.0f, 0u};
-                mtl.set_pso(enc, m5x::PSO_hadamard32_bf16);
+                mtl.set_pso(enc, m5x::PSO_hadamard32_bf16_to_f16);
                 mtl.set_buf(enc, moe_H_buf, 0, 0);
                 mtl.set_buf(enc, moe_H_hbuf, 0, 1);
                 mtl.set_bytes(enc, &hp, sizeof(hp), 2);
@@ -1128,13 +1261,59 @@ struct M5xEngine {
         const m5x::DenseWeight& head,
         id<MTLBuffer> h_plain, id<MTLBuffer> h_h32,
         uint32_t M_logits, uint32_t h_row_offset,
-        bool greedy_only
+        bool greedy_only,
+        uint32_t sample_base_pos = 0u,
+        uint32_t out_slot_offset = 0u
     ) {
         const uint32_t n_tgs = (head.N + 15u) / 16u;
         m5x::GemmParams hp{M_logits, head.N, D, 0u};
         const size_t x_off = size_t(h_row_offset) * D * 2u;
+        const size_t id_off = size_t(out_slot_offset) * sizeof(int32_t);
+        const size_t val_off = size_t(out_slot_offset) * sizeof(float);
+        const size_t log_off = size_t(out_slot_offset) * head.N * sizeof(float);
+        const bool use_gpu_gumbel = greedy_only && gumbel_active;
 
-        if (greedy_only) {
+        if (greedy_only && !use_gpu_gumbel) {
+            if (head.mode == 1u && head.w_lo4 != nil) {
+                // Bit-Plane Screened Q80P LM Head (52.9% bytes in Pass 1 + exact survivor rescore!)
+                mtl.set_pso(enc, m5x::PSO_q80p_prep_xmeta);
+                mtl.set_buf(enc, h_plain, x_off, 0);
+                mtl.set_buf(enc, q80p_xsum_buf, 0, 1);
+                mtl.set_buf(enc, q80p_xabs_buf, 0, 2);
+                mtl.set_bytes(enc, &hp, sizeof(hp), 3);
+                mtl.disp_tg(enc, MTLSizeMake(M_logits, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+
+                mtl.set_pso(enc, m5x::PsoId(m5x::PSO_q80p_head_screen_m1 + (M_logits - 1u)));
+                mtl.set_buf(enc, h_plain, x_off, 0);
+                mtl.set_buf(enc, q80p_xsum_buf, 0, 1);
+                mtl.set_buf(enc, q80p_xabs_buf, 0, 2);
+                mtl.set_buf(enc, head.w, 0, 3);
+                mtl.set_buf(enc, head.s, 0, 4);
+                mtl.set_buf(enc, logits_buf, 0, 5);
+                mtl.set_buf(enc, tg_lb_buf, 0, 6);
+                mtl.set_buf(enc, tg_vals_buf, 0, 7);
+                mtl.set_buf(enc, tg_idxs_buf, 0, 8);
+                mtl.set_bytes(enc, &hp, sizeof(hp), 9);
+                mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
+                mtl.barrier(enc);
+
+                uint32_t sp[4] = {head.N, D, n_tgs, M_logits};
+                mtl.set_pso(enc, m5x::PSO_q80p_select_and_rescore);
+                mtl.set_buf(enc, h_plain, x_off, 0);
+                mtl.set_buf(enc, head.w, 0, 1);
+                mtl.set_buf(enc, head.w_lo4, 0, 2);
+                mtl.set_buf(enc, head.s, 0, 3);
+                mtl.set_buf(enc, logits_buf, 0, 4);
+                mtl.set_buf(enc, tg_lb_buf, 0, 5);
+                mtl.set_buf(enc, tg_vals_buf, 0, 6);
+                mtl.set_buf(enc, tg_idxs_buf, 0, 7);
+                mtl.set_buf(enc, argmax_id_buf, id_off, 8);
+                mtl.set_buf(enc, argmax_val_buf, val_off, 9);
+                mtl.set_bytes(enc, sp, sizeof(sp), 10);
+                mtl.disp_tg(enc, MTLSizeMake(M_logits, 1, 1), MTLSizeMake(256, 1, 1));
+                return;
+            }
             if (head.mode == 0) {
                 mtl.set_pso(enc, m5x::PsoId(m5x::PSO_bf16_head_argmax_m1 + (M_logits - 1u)));
                 mtl.set_buf(enc, h_plain, x_off, 0);
@@ -1166,8 +1345,8 @@ struct M5xEngine {
             mtl.set_pso(enc, m5x::PSO_reduce_tg_argmax_multi);
             mtl.set_buf(enc, tg_vals_buf, 0, 0);
             mtl.set_buf(enc, tg_idxs_buf, 0, 1);
-            mtl.set_buf(enc, argmax_id_buf, 0, 2);
-            mtl.set_buf(enc, argmax_val_buf, 0, 3);
+            mtl.set_buf(enc, argmax_id_buf, id_off, 2);
+            mtl.set_buf(enc, argmax_val_buf, val_off, 3);
             mtl.set_bytes(enc, rp, sizeof(rp), 4);
             mtl.disp_tg(enc, MTLSizeMake(M_logits, 1, 1), MTLSizeMake(256, 1, 1));
         } else {
@@ -1175,33 +1354,50 @@ struct M5xEngine {
                 mtl.set_pso(enc, m5x::PsoId(m5x::PSO_bf16_head_m1 + (M_logits - 1u)));
                 mtl.set_buf(enc, h_plain, x_off, 0);
                 mtl.set_buf(enc, head.w, 0, 1);
-                mtl.set_buf(enc, logits_buf, 0, 2);
+                mtl.set_buf(enc, logits_buf, log_off, 2);
                 mtl.set_bytes(enc, &hp, sizeof(hp), 3);
+            } else if (head.mode == 1 && head.w_lo4 != nil) {
+                mtl.set_pso(enc, m5x::PsoId(m5x::PSO_q80p_head_full_m1 + (M_logits - 1u)));
+                mtl.set_buf(enc, h_plain, x_off, 0);
+                mtl.set_buf(enc, head.w, 0, 1);
+                mtl.set_buf(enc, head.w_lo4, 0, 2);
+                mtl.set_buf(enc, head.s, 0, 3);
+                mtl.set_buf(enc, logits_buf, log_off, 4);
+                mtl.set_bytes(enc, &hp, sizeof(hp), 5);
             } else if (head.mode == 1) {
                 mtl.set_pso(enc, m5x::PsoId(m5x::PSO_q8_head_m1 + (M_logits - 1u)));
                 mtl.set_buf(enc, h_plain, x_off, 0);
                 mtl.set_buf(enc, head.w, 0, 1);
                 mtl.set_buf(enc, head.s, 0, 2);
-                mtl.set_buf(enc, logits_buf, 0, 3);
+                mtl.set_buf(enc, logits_buf, log_off, 3);
                 mtl.set_bytes(enc, &hp, sizeof(hp), 4);
             } else {
                 mtl.set_pso(enc, m5x::PsoId(m5x::PSO_qh4_head_m1 + (M_logits - 1u)));
                 mtl.set_buf(enc, h_h32, x_off, 0);
                 mtl.set_buf(enc, head.w, 0, 1);
                 mtl.set_buf(enc, head.s, 0, 2);
-                mtl.set_buf(enc, logits_buf, 0, 3);
+                mtl.set_buf(enc, logits_buf, log_off, 3);
                 mtl.set_bytes(enc, &hp, sizeof(hp), 4);
             }
             mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
             mtl.barrier(enc);
 
-            uint32_t ap[2] = {head.N, M_logits};
-            mtl.set_pso(enc, m5x::PSO_logits_argmax);
-            mtl.set_buf(enc, logits_buf, 0, 0);
-            mtl.set_buf(enc, argmax_id_buf, 0, 1);
-            mtl.set_buf(enc, argmax_val_buf, 0, 2);
-            mtl.set_bytes(enc, ap, sizeof(ap), 3);
-            mtl.disp_tg(enc, MTLSizeMake(M_logits, 1, 1), MTLSizeMake(256, 1, 1));
+            if (use_gpu_gumbel) {
+                m5x::GumbelParams gp{head.N, M_logits, gumbel_inv_T, gumbel_minp_delta,
+                                     gumbel_seed_lo, gumbel_seed_hi, sample_base_pos, 0u};
+                mtl.set_pso(enc, m5x::PSO_logits_sample_gumbel_minp);
+                mtl.set_buf(enc, logits_buf, log_off, 0);
+                mtl.set_buf(enc, argmax_id_buf, id_off, 1);
+                mtl.set_bytes(enc, &gp, sizeof(gp), 2);
+                mtl.disp_tg(enc, MTLSizeMake(M_logits, 1, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                uint32_t ap[2] = {head.N, M_logits};
+                mtl.set_pso(enc, m5x::PSO_logits_argmax);
+                mtl.set_buf(enc, logits_buf, log_off, 0);
+                mtl.set_buf(enc, argmax_id_buf, id_off, 1);
+                mtl.set_bytes(enc, ap, sizeof(ap), 2);
+                mtl.disp_tg(enc, MTLSizeMake(M_logits, 1, 1), MTLSizeMake(256, 1, 1));
+            }
         }
     }
 };
@@ -1257,6 +1453,11 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->head_quant = cfg->head_quant_mode;
     eng->moe_quant = cfg->moe_quant_mode;
     eng->swift_thresh = cfg->swift_thresh;
+    eng->kv_int8 = cfg->kv_int8;
+    {
+        const char* no_nax = std::getenv("M5X_NO_NAX_DSA");
+        eng->use_nax_dsa = !(no_nax && no_nax[0] == '1');
+    }
     eng->enable_profile = cfg->enable_profile;
 
     if (!eng->mtl.init(cfg->shader_dir, cfg->cache_dir ? cfg->cache_dir : "")) {
@@ -1269,14 +1470,18 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     const char* dq_str = (eng->dense_quant == 0) ? "BF16(lossless)" : (eng->dense_quant == 1) ? "Q8_0" : "QH4";
     const char* hq_str = (eng->head_quant == 0)  ? "BF16(lossless)" : (eng->head_quant == 1)  ? "Q8_0" : "QH4";
     const char* mq_str = (eng->moe_quant == 0)   ? "MXFP4(lossless)": (eng->moe_quant == 1)   ? "QH3"  : "QH25";
-    std::fprintf(stderr, "[m5x] Loading D=%u blocks=%u | dense=%s head=%s moe=%s swift=%.2f ctx=%u\n",
-                 eng->D, cfg->n_blocks, dq_str, hq_str, mq_str, eng->swift_thresh, eng->max_seq);
+    std::fprintf(stderr, "[m5x] Loading D=%u blocks=%u | dense=%s head=%s moe=%s kv=%s swift=%.2f ctx=%u\n",
+                 eng->D, cfg->n_blocks, dq_str, hq_str, mq_str, eng->kv_int8 ? "INT8" : "BF16", eng->swift_thresh, eng->max_seq);
 
     // 1. Embeddings, Wide Readout, Final Norm, LM Head
     eng->tok_embeddings = m5x::load_buf_ro(eng->mtl, eng->repo, "tok_embeddings.weight");
     eng->wide_readout_logit = m5x::load_buf_ro(eng->mtl, eng->repo, "wide_residual_readout.read_logit");
     eng->final_norm = m5x::load_buf_ro(eng->mtl, eng->repo, "norm.weight");
-    eng->lm_head = m5x::load_dense_stacked(eng->mtl, eng->repo, {"output.weight"}, eng->V, eng->D, eng->head_quant);
+    if (eng->head_quant == 1u) {
+        eng->lm_head = m5x::load_q80p_head(eng->mtl, eng->repo, "output.weight", eng->V, eng->D);
+    } else {
+        eng->lm_head = m5x::load_dense_stacked(eng->mtl, eng->repo, {"output.weight"}, eng->V, eng->D, eng->head_quant);
+    }
 
     // 2. Load all decoder blocks layer-by-layer (streaming staging inside @autoreleasepool!)
     eng->blocks.resize(cfg->n_blocks);
@@ -1480,16 +1685,27 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->all_rep_beta = eng->mtl.alloc_private_rw(size_t(eng->n_gdp_layers) * eng->max_spec_M * eng->gdp_H * eng->gdp_hh * sizeof(float));
     eng->all_conv_win = eng->mtl.alloc_private_rw(size_t(eng->n_gdp_layers) * (3u + eng->max_spec_M) * eng->gdp_conv_dim * 2u);
 
+    const size_t kv_eb = eng->kv_int8 ? 1u : 2u;
     eng->dsa_kv.resize(eng->n_dsa_layers);
     for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
-        eng->dsa_kv[i].k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * 2u);
-        eng->dsa_kv[i].v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * 2u);
-        eng->dsa_kv[i].idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->dsa_idx_D * 2u);
+        eng->dsa_kv[i].k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
+        eng->dsa_kv[i].v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
+        eng->dsa_kv[i].idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->dsa_idx_D * kv_eb);
+        if (eng->kv_int8) {
+            eng->dsa_kv[i].k_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+            eng->dsa_kv[i].v_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+            eng->dsa_kv[i].idx_k_scale = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+        }
     }
     if (eng->mtp.loaded) {
-        eng->mtp_kv.k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * 2u);
-        eng->mtp_kv.v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * 2u);
-        eng->mtp_kv.idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->dsa_idx_D * 2u);
+        eng->mtp_kv.k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
+        eng->mtp_kv.v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
+        eng->mtp_kv.idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->dsa_idx_D * kv_eb);
+        if (eng->kv_int8) {
+            eng->mtp_kv.k_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+            eng->mtp_kv.v_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+            eng->mtp_kv.idx_k_scale = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+        }
     }
 
     // 5. Allocate Scratch Buffers
@@ -1526,7 +1742,7 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->idx_q_buf    = eng->mtl.alloc_private_rw(mc * eng->dsa_idx_H * eng->dsa_idx_D * 2u);
     eng->idx_wk_buf   = eng->mtl.alloc_private_rw(mc * (eng->dsa_idx_D + eng->dsa_idx_H) * 2u);
     eng->idx_scores   = eng->mtl.alloc_private_rw(32ULL * eng->max_seq * sizeof(float));
-    eng->idx_topk     = eng->mtl.alloc_private_rw(mc * eng->dsa_topk * sizeof(int32_t));
+    eng->idx_topk     = eng->mtl.alloc_private_rw(mc * (eng->dsa_topk + 16u) * sizeof(int32_t));
 
     eng->dense_mid    = eng->mtl.alloc_private_rw(mc * std::max(eng->hidden_dim, eng->moe_H) * 2u);
     eng->dense_mid_h  = eng->mtl.alloc_private_rw(mc * std::max(eng->hidden_dim, eng->moe_H) * 2u);
@@ -1559,15 +1775,19 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->mtp_tok_buf  = eng->mtl.alloc_shared(mc * sizeof(int32_t));
 
     uint32_t max_head_tgs = (eng->V + 15u) / 16u;
-    eng->logits_buf     = eng->mtl.alloc_shared(12ULL * eng->V * sizeof(float));
+    eng->logits_buf     = eng->mtl.alloc_shared(32ULL * eng->V * sizeof(float));
     eng->tg_vals_buf    = eng->mtl.alloc_private_rw(12ULL * max_head_tgs * sizeof(float));
     eng->tg_idxs_buf    = eng->mtl.alloc_private_rw(12ULL * max_head_tgs * sizeof(int32_t));
-    eng->argmax_id_buf  = eng->mtl.alloc_shared(12u * sizeof(int32_t));
-    eng->argmax_val_buf = eng->mtl.alloc_shared(12u * sizeof(float));
+    eng->argmax_id_buf  = eng->mtl.alloc_shared(32u * sizeof(int32_t));
+    eng->argmax_val_buf = eng->mtl.alloc_shared(32u * sizeof(float));
     eng->tg_lse_buf     = eng->mtl.alloc_private_rw(((eng->V + 15u) / 16u) * sizeof(float));
     eng->mtp_chain_tok  = eng->mtl.alloc_shared(16u * sizeof(int32_t));
     eng->draft_ids_buf  = eng->mtl.alloc_shared(16u * sizeof(int32_t));
     eng->draft_conf_buf = eng->mtl.alloc_shared(16u * sizeof(float));
+    eng->mtp_state_buf  = eng->mtl.alloc_shared(16u * sizeof(uint32_t));
+    eng->q80p_xsum_buf  = eng->mtl.alloc_private_rw(12ULL * (eng->D / 32u) * sizeof(float));
+    eng->q80p_xabs_buf  = eng->mtl.alloc_private_rw(12ULL * (eng->D / 32u) * sizeof(float));
+    eng->tg_lb_buf      = eng->mtl.alloc_private_rw(12ULL * max_head_tgs * sizeof(float));
 
     // Pin all allocations in MTLResidencySet + 750ms keepalive!
     eng->mtl.commit_residency();
@@ -1700,7 +1920,7 @@ int32_t m5x_forward(
                 size_t cwin_off = size_t(gslot) * (3u + eng->max_spec_M) * eng->gdp_conv_dim * 2u;
                 id<MTLBuffer> recur_qkv_in = eng->gdp_qkv_gate;
                 uint32_t recur_stride = row_stride;
-                if (M <= 12u) {
+                if (M <= 12u || is_spec_verify) {
                     m5x::GdpConvParams cp{M, eng->gdp_conv_dim, eng->gdp_conv_k, is_spec_verify ? 1u : 0u};
                     eng->mtl.set_pso(enc, m5x::PSO_gdp_conv1d_silu_decode);
                     eng->mtl.set_buf(enc, eng->gdp_qkv_gate, 0, 0);
@@ -1961,10 +2181,15 @@ int32_t m5x_forward(
             if (do_prof) t_moe_dense += flush_and_time(eng, cb, enc);
         }
 
-        // LM Head (either last 1 token or all M<=12 tokens for speculative verification!)
-        uint32_t M_logits = (return_all_logits && M <= 12u) ? M : 1u;
+        // LM Head (last 1 token or all M<=32 tokens for wide speculative verification!)
+        uint32_t M_logits = (return_all_logits && M <= eng->max_spec_M) ? M : 1u;
         uint32_t h_off = (M_logits == 1u) ? (M - 1u) : 0u;
-        eng->encode_lm_head(enc, eng->lm_head, eng->last_hidden, eng->norm_ah, M_logits, h_off, greedy_only);
+        for (uint32_t m0 = 0u; m0 < M_logits; m0 += 12u) {
+            uint32_t mc = std::min<uint32_t>(12u, M_logits - m0);
+            if (m0 > 0u) eng->mtl.barrier(enc);
+            eng->encode_lm_head(enc, eng->lm_head, eng->last_hidden, eng->norm_ah,
+                                mc, h_off + m0, greedy_only, start_pos + h_off + m0 + 1u, m0);
+        }
 
         [enc endEncoding];
         [cb commit];
@@ -1992,7 +2217,7 @@ int32_t m5x_forward(
     }
 
     const int32_t* ids = (const int32_t*)[eng->argmax_id_buf contents];
-    uint32_t last_slot = (return_all_logits && M <= 12u) ? (M - 1u) : 0u;
+    uint32_t last_slot = (return_all_logits && M <= eng->max_spec_M) ? (M - 1u) : 0u;
     return ids[last_slot];
 }
 
@@ -2035,7 +2260,9 @@ static void encode_mtp_layer(
     id<MTLBuffer> h_out_h32,
     uint32_t M,
     uint32_t start_pos,
-    bool h32_for_head
+    bool h32_for_head,
+    bool kv_only = false,
+    uint32_t reuse_extra_k = 0u
 ) {
     const auto& mtp = eng->mtp;
     const bool h32_d = (eng->dense_quant == 2u);
@@ -2071,7 +2298,7 @@ static void encode_mtp_layer(
         eng->mtl.set_bytes(enc, &np, sizeof(np), 4);
         eng->mtl.disp_tg(enc, MTLSizeMake(M, 1, 1), MTLSizeMake(256, 1, 1));
 
-        if (mtp.has_shortcut) {
+        if (mtp.has_shortcut && !kv_only) {
             eng->mtl.set_pso(enc, m5x::PSO_rmsnorm_bf16);
             eng->mtl.set_buf(enc, eng->mtp_res, 0, 0);
             eng->mtl.set_buf(enc, mtp.moe.shortcut_pre_norm, 0, 1);
@@ -2083,13 +2310,15 @@ static void encode_mtp_layer(
         eng->mtl.barrier(enc);
     }
 
-    // 4. MTP SparseMQA Attention
+    // 4. MTP SparseMQA Attention (kv_only skips attn + wo + 512-expert MoE!)
     eng->encode_dsa(
         enc, mtp.dsa_wqkv, mtp.dsa_wo, true,
         mtp.idx_q_norm_w, mtp.idx_q_norm_b, mtp.idx_wq_b,
         mtp.idx_wk_w, mtp.idx_k_norm_w, mtp.idx_k_norm_b,
-        eng->mtp_kv, eng->norm_a, eng->norm_ah, eng->mixer_out, M, start_pos
+        eng->mtp_kv, eng->norm_a, eng->norm_ah, eng->mixer_out, M, start_pos,
+        nullptr, nil, nil, false, kv_only, reuse_extra_k
     );
+    if (kv_only) return;
     eng->mtl.barrier(enc);
 
     // 5. Residual add + post_attention_layernorm -> norm_a/norm_ah
@@ -2136,7 +2365,7 @@ void m5x_mtp_ingest(M5xEngine* eng, const int32_t* next_tokens, uint32_t n_toks,
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [eng->mtl.queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        encode_mtp_layer(eng, enc, eng->mtp_tok_buf, eng->last_hidden, eng->norm_a, eng->norm_ah, n_toks, start_pos, false);
+        encode_mtp_layer(eng, enc, eng->mtp_tok_buf, eng->last_hidden, eng->norm_a, eng->norm_ah, n_toks, start_pos, false, true);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2155,32 +2384,68 @@ static void encode_gpu_chained_mtp_steps(
     m5x::GemmParams hp{1u, head.N, eng->D, 0u};
     id<MTLBuffer> sl_buf = use_sl ? eng->mtp.shortlist_ids_gpu : eng->mtp_chain_tok;
 
+    static float g_early_tau = [](){ const char* e = std::getenv("M5X_DRAFT_TAU"); return e ? std::strtof(e, nullptr) : 0.0f; }();
+    uint32_t* st = (uint32_t*)[eng->mtp_state_buf contents];
+    st[0] = n_tgs; st[1] = 1u; st[2] = 1u; st[3] = 1u;
+    float one = 1.0f; std::memcpy(&st[4], &one, 4);
+    std::memcpy(&st[5], &g_early_tau, 4);
+
+    const bool step0_sparse = (start_pos + 1u > eng->dsa_topk);
+    const bool use_gumbel = eng->gumbel_active;
+
     for (uint32_t step = 0; step < k_steps; ++step) {
         if (start_pos + step >= eng->max_seq) break;
-        encode_mtp_layer(eng, enc, eng->mtp_chain_tok, eng->mtp_h_cur, eng->mtp_h_cur, eng->norm_ah, 1u, start_pos + step, true);
+        uint32_t reuse_k = (step0_sparse && step > 0u) ? step : 0u;
+        encode_mtp_layer(eng, enc, eng->mtp_chain_tok, eng->mtp_h_cur, eng->mtp_h_cur, eng->norm_ah, 1u, start_pos + step, true, false, reuse_k);
 
-        eng->mtl.set_pso(enc, m5x::PSO_qh4_head_argmax_conf_m1);
-        eng->mtl.set_buf(enc, eng->norm_ah, 0, 0);
-        eng->mtl.set_buf(enc, head.w, 0, 1);
-        eng->mtl.set_buf(enc, head.s, 0, 2);
-        eng->mtl.set_buf(enc, eng->tg_vals_buf, 0, 3);
-        eng->mtl.set_buf(enc, eng->tg_idxs_buf, 0, 4);
-        eng->mtl.set_buf(enc, eng->tg_lse_buf,  0, 5);
-        eng->mtl.set_bytes(enc, &hp, sizeof(hp), 6);
-        eng->mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
-        eng->mtl.barrier(enc);
+        if (use_gumbel) {
+            eng->mtl.set_pso(enc, m5x::PSO_qh4_head_m1);
+            eng->mtl.set_buf(enc, eng->norm_ah, 0, 0);
+            eng->mtl.set_buf(enc, head.w, 0, 1);
+            eng->mtl.set_buf(enc, head.s, 0, 2);
+            eng->mtl.set_buf(enc, eng->logits_buf, 0, 3);
+            eng->mtl.set_bytes(enc, &hp, sizeof(hp), 4);
+            if (step == 0u) eng->mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
+            else            eng->mtl.disp_ind(enc, eng->mtp_state_buf, 0, MTLSizeMake(128, 1, 1));
+            eng->mtl.barrier(enc);
 
-        uint32_t rp[4] = {n_tgs, use_sl ? 1u : 0u, step, 0u};
-        eng->mtl.set_pso(enc, m5x::PSO_reduce_tg_argmax_conf);
-        eng->mtl.set_buf(enc, eng->tg_vals_buf, 0, 0);
-        eng->mtl.set_buf(enc, eng->tg_idxs_buf, 0, 1);
-        eng->mtl.set_buf(enc, eng->tg_lse_buf,  0, 2);
-        eng->mtl.set_buf(enc, sl_buf,           0, 3);
-        eng->mtl.set_buf(enc, eng->draft_ids_buf,  0, 4);
-        eng->mtl.set_buf(enc, eng->draft_conf_buf, 0, 5);
-        eng->mtl.set_buf(enc, eng->mtp_chain_tok,  0, 6);
-        eng->mtl.set_bytes(enc, rp, sizeof(rp), 7);
-        eng->mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            m5x::GumbelParams gp{head.N, step, eng->gumbel_inv_T, eng->gumbel_minp_delta,
+                                 eng->gumbel_seed_lo, eng->gumbel_seed_hi, start_pos + 2u, use_sl ? 1u : 0u};
+            eng->mtl.set_pso(enc, m5x::PSO_mtp_sample_gumbel_minp);
+            eng->mtl.set_buf(enc, eng->logits_buf,     0, 0);
+            eng->mtl.set_buf(enc, sl_buf,              0, 1);
+            eng->mtl.set_buf(enc, eng->draft_ids_buf,  0, 2);
+            eng->mtl.set_buf(enc, eng->draft_conf_buf, 0, 3);
+            eng->mtl.set_buf(enc, eng->mtp_chain_tok,  0, 4);
+            eng->mtl.set_buf(enc, eng->mtp_state_buf,  0, 5);
+            eng->mtl.set_bytes(enc, &gp, sizeof(gp), 6);
+            eng->mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+        } else {
+            eng->mtl.set_pso(enc, m5x::PSO_qh4_head_argmax_conf_m1);
+            eng->mtl.set_buf(enc, eng->norm_ah, 0, 0);
+            eng->mtl.set_buf(enc, head.w, 0, 1);
+            eng->mtl.set_buf(enc, head.s, 0, 2);
+            eng->mtl.set_buf(enc, eng->tg_vals_buf, 0, 3);
+            eng->mtl.set_buf(enc, eng->tg_idxs_buf, 0, 4);
+            eng->mtl.set_buf(enc, eng->tg_lse_buf,  0, 5);
+            eng->mtl.set_bytes(enc, &hp, sizeof(hp), 6);
+            if (step == 0u) eng->mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
+            else            eng->mtl.disp_ind(enc, eng->mtp_state_buf, 0, MTLSizeMake(128, 1, 1));
+            eng->mtl.barrier(enc);
+
+            uint32_t rp[4] = {n_tgs, use_sl ? 1u : 0u, step, 0u};
+            eng->mtl.set_pso(enc, m5x::PSO_reduce_tg_argmax_conf);
+            eng->mtl.set_buf(enc, eng->tg_vals_buf, 0, 0);
+            eng->mtl.set_buf(enc, eng->tg_idxs_buf, 0, 1);
+            eng->mtl.set_buf(enc, eng->tg_lse_buf,  0, 2);
+            eng->mtl.set_buf(enc, sl_buf,           0, 3);
+            eng->mtl.set_buf(enc, eng->draft_ids_buf,  0, 4);
+            eng->mtl.set_buf(enc, eng->draft_conf_buf, 0, 5);
+            eng->mtl.set_buf(enc, eng->mtp_chain_tok,  0, 6);
+            eng->mtl.set_buf(enc, eng->mtp_state_buf,  0, 7);
+            eng->mtl.set_bytes(enc, rp, sizeof(rp), 8);
+            eng->mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+        }
         if (step + 1u < k_steps) eng->mtl.barrier(enc);
     }
 }
@@ -2312,7 +2577,7 @@ void m5x_commit_and_draft_mtp(
             eng->mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
 
             if (n_acc_drafts > 0 && cur_pos + n_acc_drafts <= eng->max_seq) {
-                encode_mtp_layer(eng, enc, eng->mtp_tok_buf, eng->last_hidden, eng->norm_a, eng->norm_ah, n_acc_drafts, cur_pos, false);
+                encode_mtp_layer(eng, enc, eng->mtp_tok_buf, eng->last_hidden, eng->norm_a, eng->norm_ah, n_acc_drafts, cur_pos, false, true);
             }
         }
 
@@ -2454,12 +2719,12 @@ void m5x_commit_and_seed_mtp(
 
 
 int32_t m5x_argmax_slot(const M5xEngine* eng, uint32_t slot) {
-    if (!eng || slot >= 12u) return -1;
+    if (!eng || slot >= eng->max_spec_M) return -1;
     return ((const int32_t*)[eng->argmax_id_buf contents])[slot];
 }
 
 const float* m5x_logits_ptr(const M5xEngine* eng, uint32_t slot) {
-    if (!eng || slot >= 12u) return nullptr;
+    if (!eng || slot >= eng->max_spec_M) return nullptr;
     return ((const float*)[eng->logits_buf contents]) + size_t(slot) * eng->V;
 }
 
@@ -2471,8 +2736,21 @@ static inline uint64_t splitmix64(uint64_t* state) {
 }
 
 // Exact Mistral 5 sampler: greedy if temperature <= 0, else temperature + min_p + top_p!
+void m5x_set_gpu_sampler(M5xEngine* eng, float temperature, float min_p, uint64_t seed) {
+    if (!eng) return;
+    if (temperature > 1e-5f) {
+        eng->gumbel_active     = true;
+        eng->gumbel_inv_T      = 1.0f / temperature;
+        eng->gumbel_minp_delta = (min_p > 0.0f) ? (temperature * std::log(min_p)) : -1e29f;
+        eng->gumbel_seed_lo    = uint32_t(seed & 0xFFFFFFFFULL);
+        eng->gumbel_seed_hi    = uint32_t((seed >> 32) & 0xFFFFFFFFULL);
+    } else {
+        eng->gumbel_active = false;
+    }
+}
+
 int32_t m5x_sample_logits(M5xEngine* eng, uint32_t slot, float temperature, float top_p, float min_p, uint64_t* rng_state) {
-    if (!eng || slot >= 12u) return -1;
+    if (!eng || slot >= eng->max_spec_M) return -1;
     if (temperature <= 1e-5f) return m5x_argmax_slot(eng, slot);
 
     const float* logits = m5x_logits_ptr(eng, slot);
@@ -2523,11 +2801,21 @@ int32_t m5x_sample_logits(M5xEngine* eng, uint32_t slot, float temperature, floa
 
 void m5x_save_snapshot(M5xEngine* eng, const int32_t* seq, uint32_t len, bool mtp_seeded, bool pinned) {
     if (!eng || len == 0 || len > eng->max_seq) return;
-    // Limit pool to 8 snapshots (keep pinned ones)
-    if (eng->snapshots.size() >= 8) {
-        for (auto it = eng->snapshots.begin(); it != eng->snapshots.end(); ++it) {
-            if (!it->pinned) { eng->snapshots.erase(it); break; }
+    // Deduplicate exact token-sequence snapshots (preserve pinned flag)
+    for (auto& s : eng->snapshots) {
+        if (s.tokens.size() == len && std::memcmp(s.tokens.data(), seq, size_t(len) * sizeof(int32_t)) == 0) {
+            if (pinned) s.pinned = true;
+            if (mtp_seeded) s.has_mtp_kv = true;
+            return;
         }
+    }
+    // Limit pool to 12 snapshots (evict oldest unpinned first)
+    if (eng->snapshots.size() >= 12) {
+        bool erased = false;
+        for (auto it = eng->snapshots.begin(); it != eng->snapshots.end(); ++it) {
+            if (!it->pinned) { eng->snapshots.erase(it); erased = true; break; }
+        }
+        if (!erased) eng->snapshots.erase(eng->snapshots.begin());
     }
     m5x::PrefixSnapshot snap;
     snap.tokens.assign(seq, seq + len);
@@ -2542,25 +2830,47 @@ void m5x_save_snapshot(M5xEngine* eng, const int32_t* seq, uint32_t len, bool mt
     snap.gdp_conv.resize(c_elems);
     std::memcpy(snap.gdp_conv.data(), [eng->all_gdp_conv contents], c_elems * sizeof(uint16_t));
 
+    const size_t kv_eb = eng->kv_int8 ? 1u : 2u;
     snap.dsa_k.resize(eng->n_dsa_layers);
     snap.dsa_v.resize(eng->n_dsa_layers);
     snap.dsa_idx_k.resize(eng->n_dsa_layers);
+    if (eng->kv_int8) {
+        snap.dsa_k_sc.resize(eng->n_dsa_layers);
+        snap.dsa_v_sc.resize(eng->n_dsa_layers);
+        snap.dsa_idx_k_sc.resize(eng->n_dsa_layers);
+    }
     for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
-        snap.dsa_k[i].resize(size_t(len) * eng->head_dim);
-        snap.dsa_v[i].resize(size_t(len) * eng->head_dim);
-        snap.dsa_idx_k[i].resize(size_t(len) * eng->dsa_idx_D);
-        std::memcpy(snap.dsa_k[i].data(), [eng->dsa_kv[i].k_cache contents], size_t(len) * eng->head_dim * 2u);
-        std::memcpy(snap.dsa_v[i].data(), [eng->dsa_kv[i].v_cache contents], size_t(len) * eng->head_dim * 2u);
-        std::memcpy(snap.dsa_idx_k[i].data(), [eng->dsa_kv[i].idx_k_cache contents], size_t(len) * eng->dsa_idx_D * 2u);
+        snap.dsa_k[i].resize(size_t(len) * eng->head_dim * kv_eb);
+        snap.dsa_v[i].resize(size_t(len) * eng->head_dim * kv_eb);
+        snap.dsa_idx_k[i].resize(size_t(len) * eng->dsa_idx_D * kv_eb);
+        std::memcpy(snap.dsa_k[i].data(), [eng->dsa_kv[i].k_cache contents], snap.dsa_k[i].size());
+        std::memcpy(snap.dsa_v[i].data(), [eng->dsa_kv[i].v_cache contents], snap.dsa_v[i].size());
+        std::memcpy(snap.dsa_idx_k[i].data(), [eng->dsa_kv[i].idx_k_cache contents], snap.dsa_idx_k[i].size());
+        if (eng->kv_int8) {
+            snap.dsa_k_sc[i].resize(len);
+            snap.dsa_v_sc[i].resize(len);
+            snap.dsa_idx_k_sc[i].resize(len);
+            std::memcpy(snap.dsa_k_sc[i].data(), [eng->dsa_kv[i].k_scale contents], size_t(len) * 2u);
+            std::memcpy(snap.dsa_v_sc[i].data(), [eng->dsa_kv[i].v_scale contents], size_t(len) * 2u);
+            std::memcpy(snap.dsa_idx_k_sc[i].data(), [eng->dsa_kv[i].idx_k_scale contents], size_t(len) * 2u);
+        }
     }
     if (eng->mtp.loaded && mtp_seeded && len > 1) {
         uint32_t mlen = len - 1;
-        snap.mtp_k.resize(size_t(mlen) * eng->head_dim);
-        snap.mtp_v.resize(size_t(mlen) * eng->head_dim);
-        snap.mtp_idx_k.resize(size_t(mlen) * eng->dsa_idx_D);
-        std::memcpy(snap.mtp_k.data(), [eng->mtp_kv.k_cache contents], size_t(mlen) * eng->head_dim * 2u);
-        std::memcpy(snap.mtp_v.data(), [eng->mtp_kv.v_cache contents], size_t(mlen) * eng->head_dim * 2u);
-        std::memcpy(snap.mtp_idx_k.data(), [eng->mtp_kv.idx_k_cache contents], size_t(mlen) * eng->dsa_idx_D * 2u);
+        snap.mtp_k.resize(size_t(mlen) * eng->head_dim * kv_eb);
+        snap.mtp_v.resize(size_t(mlen) * eng->head_dim * kv_eb);
+        snap.mtp_idx_k.resize(size_t(mlen) * eng->dsa_idx_D * kv_eb);
+        std::memcpy(snap.mtp_k.data(), [eng->mtp_kv.k_cache contents], snap.mtp_k.size());
+        std::memcpy(snap.mtp_v.data(), [eng->mtp_kv.v_cache contents], snap.mtp_v.size());
+        std::memcpy(snap.mtp_idx_k.data(), [eng->mtp_kv.idx_k_cache contents], snap.mtp_idx_k.size());
+        if (eng->kv_int8) {
+            snap.mtp_k_sc.resize(mlen);
+            snap.mtp_v_sc.resize(mlen);
+            snap.mtp_idx_k_sc.resize(mlen);
+            std::memcpy(snap.mtp_k_sc.data(), [eng->mtp_kv.k_scale contents], size_t(mlen) * 2u);
+            std::memcpy(snap.mtp_v_sc.data(), [eng->mtp_kv.v_scale contents], size_t(mlen) * 2u);
+            std::memcpy(snap.mtp_idx_k_sc.data(), [eng->mtp_kv.idx_k_scale contents], size_t(mlen) * 2u);
+        }
     }
     eng->snapshots.push_back(std::move(snap));
 }
@@ -2590,14 +2900,24 @@ uint32_t m5x_restore_best_prefix(M5xEngine* eng, const int32_t* prompt_ids, uint
     std::memcpy([eng->all_gdp_S contents], snap.gdp_S.data(), snap.gdp_S.size() * sizeof(float));
     std::memcpy([eng->all_gdp_conv contents], snap.gdp_conv.data(), snap.gdp_conv.size() * sizeof(uint16_t));
     for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
-        std::memcpy([eng->dsa_kv[i].k_cache contents], snap.dsa_k[i].data(), snap.dsa_k[i].size() * 2u);
-        std::memcpy([eng->dsa_kv[i].v_cache contents], snap.dsa_v[i].data(), snap.dsa_v[i].size() * 2u);
-        std::memcpy([eng->dsa_kv[i].idx_k_cache contents], snap.dsa_idx_k[i].data(), snap.dsa_idx_k[i].size() * 2u);
+        std::memcpy([eng->dsa_kv[i].k_cache contents], snap.dsa_k[i].data(), snap.dsa_k[i].size());
+        std::memcpy([eng->dsa_kv[i].v_cache contents], snap.dsa_v[i].data(), snap.dsa_v[i].size());
+        std::memcpy([eng->dsa_kv[i].idx_k_cache contents], snap.dsa_idx_k[i].data(), snap.dsa_idx_k[i].size());
+        if (eng->kv_int8 && i < snap.dsa_k_sc.size()) {
+            std::memcpy([eng->dsa_kv[i].k_scale contents], snap.dsa_k_sc[i].data(), snap.dsa_k_sc[i].size() * 2u);
+            std::memcpy([eng->dsa_kv[i].v_scale contents], snap.dsa_v_sc[i].data(), snap.dsa_v_sc[i].size() * 2u);
+            std::memcpy([eng->dsa_kv[i].idx_k_scale contents], snap.dsa_idx_k_sc[i].data(), snap.dsa_idx_k_sc[i].size() * 2u);
+        }
     }
     if (eng->mtp.loaded && snap.has_mtp_kv && !snap.mtp_k.empty()) {
-        std::memcpy([eng->mtp_kv.k_cache contents], snap.mtp_k.data(), snap.mtp_k.size() * 2u);
-        std::memcpy([eng->mtp_kv.v_cache contents], snap.mtp_v.data(), snap.mtp_v.size() * 2u);
-        std::memcpy([eng->mtp_kv.idx_k_cache contents], snap.mtp_idx_k.data(), snap.mtp_idx_k.size() * 2u);
+        std::memcpy([eng->mtp_kv.k_cache contents], snap.mtp_k.data(), snap.mtp_k.size());
+        std::memcpy([eng->mtp_kv.v_cache contents], snap.mtp_v.data(), snap.mtp_v.size());
+        std::memcpy([eng->mtp_kv.idx_k_cache contents], snap.mtp_idx_k.data(), snap.mtp_idx_k.size());
+        if (eng->kv_int8 && !snap.mtp_k_sc.empty()) {
+            std::memcpy([eng->mtp_kv.k_scale contents], snap.mtp_k_sc.data(), snap.mtp_k_sc.size() * 2u);
+            std::memcpy([eng->mtp_kv.v_scale contents], snap.mtp_v_sc.data(), snap.mtp_v_sc.size() * 2u);
+            std::memcpy([eng->mtp_kv.idx_k_scale contents], snap.mtp_idx_k_sc.data(), snap.mtp_idx_k_sc.size() * 2u);
+        }
         if (out_mtp_seeded) *out_mtp_seeded = true;
     }
     return best_len;

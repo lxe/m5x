@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 
 use crate::config::ModelConfig;
 use crate::ffi::{EngineOptions, M5xEngine};
-use crate::generate::{GenParams, run_generation_with_ready};
+use crate::generate::{GenParams, build_shadow_views, run_generation_with_ready};
 use crate::server::{LiveTelemetry, ServerState, build_router};
 use crate::tekken::{
     ChatMessage, MistralStreamParser, ReasoningEffort, StreamDelta, TekkenTokenizer,
@@ -86,6 +86,10 @@ struct Cli {
     /// Max-throughput Flash preset: --quant-dense qh4 --moe-quant qh3 --swift-k 0.90
     #[arg(long, default_value_t = false)]
     turbo: bool,
+
+    /// Quantize DSA & MTP KV + indexer caches to per-token symmetric INT8 (2x smaller KV/snapshots, faster long-context BW)
+    #[arg(long, default_value_t = false)]
+    kv_int8: bool,
 
     #[command(subcommand)]
     cmd: Command,
@@ -278,6 +282,7 @@ async fn main() {
         head_quant_mode: head_quant,
         moe_quant_mode: moe_quant,
         swift_thresh,
+        kv_int8: cli.kv_int8,
         enable_profile: false,
     };
 
@@ -334,6 +339,7 @@ async fn main() {
                 use_ngram: true,
                 use_prefix_cache: false,
                 mtp_steps: cli.mtp_steps,
+                shadow_views: build_shadow_views(&tok, &prompt_ids),
             };
             let mut parser = MistralStreamParser::new();
             let mut in_think = false;

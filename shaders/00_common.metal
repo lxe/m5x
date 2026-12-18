@@ -592,6 +592,34 @@ kernel void hadamard32_bf16(
     }
 }
 
+// Direct BF16 -> FWHT32 -> FP16 (half) writer for zero-conversion half4 QH2/QH3 MoE kernels!
+kernel void hadamard32_bf16_to_f16(
+    device const bfloat* X   [[buffer(0)]],
+    device half*         Y   [[buffer(1)]],
+    constant NormParams& P   [[buffer(2)]], // M, D
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    const uint D = P.D;
+    device const bfloat* xp = X + ulong(m) * D;
+    device half* yp = Y + ulong(m) * D;
+    for (uint d = tid * 4u; d < D; d += 1024u) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(xp + d));
+        *reinterpret_cast<device half4*>(yp + d) = half4(fwht32_lane4(x, lane));
+    }
+}
+
+// 1-thread helper: append current position to idx_topk[slot] for MTP indexer reuse!
+kernel void append_idx_topk_pos(
+    device int*     idx_topk [[buffer(0)]],
+    constant uint2& P        [[buffer(1)]], // x = slot, y = pos
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tid == 0u) idx_topk[P.x] = int(P.y);
+}
+
 // Gather BF16 rows by ID (for truncated draft vocab shortlist!)
 kernel void gather_bf16_rows(
     device const bfloat* src [[buffer(0)]],
@@ -723,11 +751,19 @@ kernel void reduce_tg_argmax_conf(
     device int*         out_draft_ids [[buffer(4)]],
     device float*       out_draft_conf[[buffer(5)]],
     device int*         next_tok_buf  [[buffer(6)]],
-    constant uint4&     P             [[buffer(7)]], // x = n_tgs, y = use_shortlist, z = step_idx
+    device uint*        mtp_state     [[buffer(7)]], // [0..2]=ind_head, [3]=active, [4]=cum_conf_bits, [5]=tau_bits
+    constant uint4&     P             [[buffer(8)]], // x = n_tgs, y = use_shortlist, z = step_idx
     uint tid  [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
+    if (P.z > 0u && mtp_state[3] == 0u) {
+        if (tid == 0u) {
+            out_draft_ids[P.z]  = out_draft_ids[P.z - 1u];
+            out_draft_conf[P.z] = 0.0f;
+        }
+        return;
+    }
     const uint n = P.x;
     float bv = -1e30f;
     int   bi = 0;
@@ -784,8 +820,203 @@ kernel void reduce_tg_argmax_conf(
             }
         }
         int mapped = (P.y != 0u) ? shortlist_ids[fi] : fi;
+        float conf = 1.0f / max(fl, 1.0f);
         out_draft_ids[P.z]  = mapped;
-        out_draft_conf[P.z] = 1.0f / max(fl, 1.0f);
+        out_draft_conf[P.z] = conf;
         next_tok_buf[0]     = mapped;
+        float prev_cum = (P.z == 0u) ? 1.0f : as_type<float>(mtp_state[4]);
+        float cum = prev_cum * conf;
+        mtp_state[4] = as_type<uint>(cum);
+        float tau = as_type<float>(mtp_state[5]);
+        if (P.z >= 1u && tau > 0.0f && cum < tau) {
+            mtp_state[3] = 0u;
+            mtp_state[0] = 0u; mtp_state[1] = 0u; mtp_state[2] = 0u;
+        } else {
+            mtp_state[3] = 1u;
+            mtp_state[0] = P.x; mtp_state[1] = 1u; mtp_state[2] = 1u;
+        }
+    }
+}
+
+// ============================================================================
+// Coupled Hashed Gumbel-Max + min_p Exact GPU Sampler (Daliri et al. 2408.07978)
+// Uses pure stateless hash(seed, global_pos, global_vocab_id) so target verify
+// and chained MTP drafts share identical Gumbel noise -> maximal coupling,
+// 100% exact marginal multinomial distribution, zero CPU 262K-float scans!
+// ============================================================================
+inline uint lowbias32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+inline float gumbel_noise_from_hash(uint row_seed, uint gid) {
+    uint h = lowbias32(row_seed ^ gid);
+    float u = clamp(float(h >> 8) * (1.0f / 16777216.0f), 1e-7f, 1.0f - 1e-7f);
+    return -log(-log(u));
+}
+
+struct GumbelParams {
+    uint  V;          // vocab length (262144 or shortlist_len)
+    uint  M;          // number of rows (1..12) or step index for MTP
+    float inv_T;      // 1.0 / temperature
+    float minp_delta; // temperature * log(min_p), or -1e29f if min_p <= 0
+    uint  seed_lo;
+    uint  seed_hi;
+    uint  base_pos;   // global output position of row 0 / step 0
+    uint  use_sl;     // 1 if mapping through shortlist_ids
+};
+
+// Target verify / decode exact GPU Gumbel-Max + min_p sampler (M TGs x 256 threads)
+kernel void logits_sample_gumbel_minp(
+    device const float*    logits [[buffer(0)]],
+    device int*            out_id [[buffer(1)]],
+    constant GumbelParams& P      [[buffer(2)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    device const float* row = logits + ulong(m) * P.V;
+    const uint V = P.V;
+
+    // Pass 1: find max_l for exact min_p cutoff
+    float ml = -1e30f;
+    for (uint i = tid; i < V; i += 256u) {
+        ml = max(ml, row[i]);
+    }
+    ml = simd_max(ml);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = ml;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? sm[lane] : -1e30f;
+        v = simd_max(v);
+        if (lane == 0u) sm[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float max_l = sm[0];
+    float cutoff = max_l + P.minp_delta;
+
+    // Pass 2: coupled Gumbel-Max over min_p-filtered candidates
+    uint g = P.base_pos + m;
+    uint rseed = lowbias32(P.seed_lo ^ (g * 0x9E3779B9u) ^ P.seed_hi);
+    float bv = -1e30f;
+    int   bi = 0;
+    for (uint i = tid; i < V; i += 256u) {
+        float l = row[i];
+        if (l >= cutoff) {
+            float sc = l * P.inv_T + gumbel_noise_from_hash(rseed, i);
+            if (sc > bv || (sc == bv && int(i) < bi)) { bv = sc; bi = int(i); }
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(bv, off);
+        int   oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    threadgroup float sv[8];
+    threadgroup int   si[8];
+    if (lane == 0u) { sv[sg] = bv; si[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sv[0]; int fi = si[0];
+        for (uint j = 1u; j < 8u; ++j) {
+            if (sv[j] > fv || (sv[j] == fv && si[j] < fi)) { fv = sv[j]; fi = si[j]; }
+        }
+        out_id[m] = fi;
+    }
+}
+
+// Single-CB GPU-chained MTP coupled Gumbel-Max + min_p sampler + confidence + early-stop
+kernel void mtp_sample_gumbel_minp(
+    device const float*    logits         [[buffer(0)]],
+    device const int*      shortlist_ids  [[buffer(1)]],
+    device int*            out_draft_ids  [[buffer(2)]],
+    device float*          out_draft_conf [[buffer(3)]],
+    device int*            next_tok_buf   [[buffer(4)]],
+    device uint*           mtp_state      [[buffer(5)]],
+    constant GumbelParams& P              [[buffer(6)]], // M = step_idx
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint step = P.M;
+    if (step > 0u && mtp_state[3] == 0u) {
+        if (tid == 0u) {
+            out_draft_ids[step]  = out_draft_ids[step - 1u];
+            out_draft_conf[step] = 0.0f;
+        }
+        return;
+    }
+    const uint V = P.V;
+    float ml = -1e30f;
+    for (uint i = tid; i < V; i += 256u) ml = max(ml, logits[i]);
+    ml = simd_max(ml);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = ml;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? sm[lane] : -1e30f;
+        v = simd_max(v);
+        if (lane == 0u) sm[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float max_l = sm[0];
+    float cutoff = max_l + P.minp_delta;
+
+    uint g = P.base_pos + step;
+    uint rseed = lowbias32(P.seed_lo ^ (g * 0x9E3779B9u) ^ P.seed_hi);
+    float bv = -1e30f;
+    float bl = -1e30f;
+    int   bi = 0;
+    float sum_e = 0.0f;
+    for (uint i = tid; i < V; i += 256u) {
+        float l = logits[i];
+        if (l >= cutoff) {
+            int gid = (P.use_sl != 0u) ? shortlist_ids[i] : int(i);
+            sum_e += exp((l - max_l) * P.inv_T);
+            float sc = l * P.inv_T + gumbel_noise_from_hash(rseed, uint(gid));
+            if (sc > bv || (sc == bv && gid < bi)) { bv = sc; bi = gid; bl = l; }
+        }
+    }
+    sum_e = simd_sum(sum_e);
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(bv, off);
+        float ol = simd_shuffle_down(bl, off);
+        int   oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bl = ol; }
+    }
+    threadgroup float sv[8], sbl[8], sse[8];
+    threadgroup int   si[8];
+    if (lane == 0u) { sv[sg] = bv; sbl[sg] = bl; si[sg] = bi; sse[sg] = sum_e; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sv[0], fl = sbl[0], fse = sse[0];
+        int   fi = si[0];
+        for (uint j = 1u; j < 8u; ++j) {
+            fse += sse[j];
+            if (sv[j] > fv || (sv[j] == fv && si[j] < fi)) { fv = sv[j]; fi = si[j]; fl = sbl[j]; }
+        }
+        float conf = clamp(exp((fl - max_l) * P.inv_T) / max(fse, 1e-12f), 0.0f, 1.0f);
+        out_draft_ids[step]  = fi;
+        out_draft_conf[step] = conf;
+        next_tok_buf[0]      = fi;
+        float prev_cum = (step == 0u) ? 1.0f : as_type<float>(mtp_state[4]);
+        float cum = prev_cum * conf;
+        mtp_state[4] = as_type<uint>(cum);
+        float tau = as_type<float>(mtp_state[5]);
+        uint head_tgs = (V + 15u) / 16u;
+        if (step >= 1u && tau > 0.0f && cum < tau) {
+            mtp_state[3] = 0u;
+            mtp_state[0] = 0u; mtp_state[1] = 0u; mtp_state[2] = 0u;
+        } else {
+            mtp_state[3] = 1u;
+            mtp_state[0] = head_tgs; mtp_state[1] = 1u; mtp_state[2] = 1u;
+        }
     }
 }

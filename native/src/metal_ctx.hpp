@@ -101,7 +101,26 @@ namespace m5x {
     X(qh3_grouped_w2_nax_16) \
     X(copy_bf16_row) \
     X(reduce_tg_argmax_conf) \
-    X(qh4_head_argmax_conf_m1)
+    X(qh4_head_argmax_conf_m1) \
+    X(hadamard32_bf16_to_f16) \
+    X(append_idx_topk_pos) \
+    X(logits_sample_gumbel_minp) \
+    X(mtp_sample_gumbel_minp) \
+    X(quantize_bf16_to_q80p) \
+    X(q80p_prep_xmeta) \
+    X(q80p_select_and_rescore) \
+    X(q80p_head_screen_m1) X(q80p_head_screen_m2) X(q80p_head_screen_m3) X(q80p_head_screen_m4) \
+    X(q80p_head_screen_m5) X(q80p_head_screen_m6) X(q80p_head_screen_m7) X(q80p_head_screen_m8) \
+    X(q80p_head_screen_m9) X(q80p_head_screen_m10) X(q80p_head_screen_m11) X(q80p_head_screen_m12) \
+    X(q80p_head_full_m1) X(q80p_head_full_m2) X(q80p_head_full_m3) X(q80p_head_full_m4) \
+    X(q80p_head_full_m5) X(q80p_head_full_m6) X(q80p_head_full_m7) X(q80p_head_full_m8) \
+    X(q80p_head_full_m9) X(q80p_head_full_m10) X(q80p_head_full_m11) X(q80p_head_full_m12) \
+    X(dsa_idx_score_multi) \
+    X(dsa_attn_nax_prefill) \
+    X(dsa_kv_write_i8) \
+    X(dsa_idx_k_norm_write_i8) \
+    X(dsa_idx_score_multi_i8) \
+    X(dsa_attn_splitkv_i8)
 
 enum PsoId : uint32_t {
 #define X(name) PSO_##name,
