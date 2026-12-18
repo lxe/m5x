@@ -89,7 +89,8 @@ struct DsaAttnParams {
     uint n_splits;
     float scale;     // 1 / sqrt(D)
     uint h32_out;
-    uint pad0, pad1;
+    uint pad0;       // tree_b_slot (3 if 2-branch tree active)
+    uint kv_mode;    // 0=BF16, 1=INT8, 2=H256-K8V5, 3=H256-QH4
 };
 
 struct MoeGateParams {
@@ -178,6 +179,30 @@ inline float fast_sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
 }
 
+// 4-bit Gaussian Lloyd-Max codebook (shared by QH4 weights & H256-QH4 KV cache)
+constant float Q4G_LUT[16] = {
+    -2.732596f, -2.069017f, -1.618048f, -1.256231f, -0.942350f, -0.656758f, -0.388055f, -0.128397f,
+     0.128397f,  0.388055f,  0.656758f,  0.942350f,  1.256231f,  1.618048f,  2.069017f,  2.732596f
+};
+constant half Q4G_LUT_H[16] = {
+    -2.7326h, -2.0690h, -1.6180h, -1.2562h, -0.9424h, -0.6568h, -0.3881h, -0.1284h,
+     0.1284h,  0.3881h,  0.6568h,  0.9424h,  1.2562h,  1.6180h,  2.0690h,  2.7326h
+};
+inline float4 decode_q4g_4(ushort u) {
+    return float4(Q4G_LUT[u & 15u], Q4G_LUT[(u >> 4) & 15u], Q4G_LUT[(u >> 8) & 15u], Q4G_LUT[(u >> 12) & 15u]);
+}
+inline half4 decode_q4g_4_h(ushort u) {
+    return half4(Q4G_LUT_H[u & 15u], Q4G_LUT_H[(u >> 4) & 15u], Q4G_LUT_H[(u >> 8) & 15u], Q4G_LUT_H[(u >> 12) & 15u]);
+}
+inline uint nearest_q4g(float u) {
+    uint lo = 0u;
+    if (u >= 0.0f) lo = 8u;
+    if (u >= 0.5f * (Q4G_LUT[lo + 3u] + Q4G_LUT[lo + 4u])) lo += 4u;
+    if (u >= 0.5f * (Q4G_LUT[lo + 1u] + Q4G_LUT[lo + 2u])) lo += 2u;
+    if (u >= 0.5f * (Q4G_LUT[lo + 0u] + Q4G_LUT[lo + 1u])) lo += 1u;
+    return lo;
+}
+
 // 32-point unnormalized Walsh-Hadamard across 32 lanes (1 elem/lane)
 inline float fwht32_lane1(float v, uint lane) {
     #pragma unroll
@@ -196,6 +221,49 @@ inline float4 fwht32_lane4(float4 v, uint lane) {
     { float4 p = simd_shuffle_xor(v, 2u); v = ((lane & 2u) == 0u) ? (v + p) : (p - v); }
     { float4 p = simd_shuffle_xor(v, 4u); v = ((lane & 4u) == 0u) ? (v + p) : (p - v); }
     return v;
+}
+
+// 32-point unnormalized Walsh-Hadamard across 4 consecutive lanes (8 elems/lane, zero smem!)
+inline void fwht32_lane8(thread float4& x0, thread float4& x1, uint lane) {
+    x0 = float4(x0.x + x0.y, x0.x - x0.y, x0.z + x0.w, x0.z - x0.w);
+    x1 = float4(x1.x + x1.y, x1.x - x1.y, x1.z + x1.w, x1.z - x1.w);
+    x0 = float4(x0.x + x0.z, x0.y + x0.w, x0.x - x0.z, x0.y - x0.w);
+    x1 = float4(x1.x + x1.z, x1.y + x1.w, x1.x - x1.z, x1.y - x1.w);
+    float4 t0 = x0 + x1;
+    float4 t1 = x0 - x1;
+    x0 = t0; x1 = t1;
+    { float4 p0 = simd_shuffle_xor(x0, 1u); float4 p1 = simd_shuffle_xor(x1, 1u);
+      bool lo = (lane & 1u) == 0u; x0 = lo ? (x0 + p0) : (p0 - x0); x1 = lo ? (x1 + p1) : (p1 - x1); }
+    { float4 p0 = simd_shuffle_xor(x0, 2u); float4 p1 = simd_shuffle_xor(x1, 2u);
+      bool lo = (lane & 2u) == 0u; x0 = lo ? (x0 + p0) : (p0 - x0); x1 = lo ? (x1 + p1) : (p1 - x1); }
+}
+
+// 256-point orthonormal Walsh-Hadamard across 32 lanes (8 elems/lane = 256 dims, ZERO smem, ZERO barriers!)
+// Self-inverse: H_256^T = H_256, H_256^2 = I (scaled by 1/sqrt(256) = 0.0625f).
+inline void fwht256_lane8(thread float4& x0, thread float4& x1, uint lane) {
+    fwht32_lane8(x0, x1, lane);
+    { float4 p0 = simd_shuffle_xor(x0, 4u);  float4 p1 = simd_shuffle_xor(x1, 4u);
+      bool lo = (lane & 4u)  == 0u; x0 = lo ? (x0 + p0) : (p0 - x0); x1 = lo ? (x1 + p1) : (p1 - x1); }
+    { float4 p0 = simd_shuffle_xor(x0, 8u);  float4 p1 = simd_shuffle_xor(x1, 8u);
+      bool lo = (lane & 8u)  == 0u; x0 = lo ? (x0 + p0) : (p0 - x0); x1 = lo ? (x1 + p1) : (p1 - x1); }
+    { float4 p0 = simd_shuffle_xor(x0, 16u); float4 p1 = simd_shuffle_xor(x1, 16u);
+      bool lo = (lane & 16u) == 0u; x0 = lo ? (x0 + p0) : (p0 - x0); x1 = lo ? (x1 + p1) : (p1 - x1); }
+    x0 *= 0.0625f;
+    x1 *= 0.0625f;
+}
+
+// 4-lane sub-group reductions (each 4 consecutive lanes = one 32-element block at 8 elems/lane)
+inline float sub4_max(float v) {
+    v = max(v, simd_shuffle_xor(v, 1u));
+    return max(v, simd_shuffle_xor(v, 2u));
+}
+inline float sub4_min(float v) {
+    v = min(v, simd_shuffle_xor(v, 1u));
+    return min(v, simd_shuffle_xor(v, 2u));
+}
+inline float sub4_sum(float v) {
+    v += simd_shuffle_xor(v, 1u);
+    return v + simd_shuffle_xor(v, 2u);
 }
 
 // ----------------------------------------------------------------------------

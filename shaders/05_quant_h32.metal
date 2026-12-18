@@ -9,10 +9,7 @@
 //     decoders (M=1 fused, M=2..12 dedup, M>=13 NAX prefill)
 // ============================================================================
 
-constant float Q4G_LUT[16] = {
-    -2.732596f, -2.069017f, -1.618048f, -1.256231f, -0.942350f, -0.656758f, -0.388055f, -0.128397f,
-     0.128397f,  0.388055f,  0.656758f,  0.942350f,  1.256231f,  1.618048f,  2.069017f,  2.732596f
-};
+// Q4G_LUT, Q4G_LUT_H, decode_q4g_4, decode_q4g_4_h, nearest_q4g live in 00_common.metal
 constant float Q3G_LUT[8] = {
     -2.151945f, -1.343909f, -0.756005f, -0.245094f,  0.245094f,  0.756005f,  1.343909f,  2.151945f
 };
@@ -38,17 +35,6 @@ constant half2 Q3G_PAIR_H[64] = {
     half2(-2.1519h, 2.1519h), half2(-1.3439h, 2.1519h), half2(-0.7560h, 2.1519h), half2(-0.2451h, 2.1519h), half2( 0.2451h, 2.1519h), half2( 0.7560h, 2.1519h), half2( 1.3439h, 2.1519h), half2( 2.1519h, 2.1519h)
 };
 
-constant half Q4G_LUT_H[16] = {
-    -2.7326h, -2.0690h, -1.6180h, -1.2562h, -0.9424h, -0.6568h, -0.3881h, -0.1284h,
-     0.1284h,  0.3881h,  0.6568h,  0.9424h,  1.2562h,  1.6180h,  2.0690h,  2.7326h
-};
-inline float4 decode_q4g_4(ushort u) {
-    return float4(Q4G_LUT[u & 15u], Q4G_LUT[(u >> 4) & 15u], Q4G_LUT[(u >> 8) & 15u], Q4G_LUT[(u >> 12) & 15u]);
-}
-inline half4 decode_q4g_4_h(ushort u) {
-    return half4(Q4G_LUT_H[u & 15u], Q4G_LUT_H[(u >> 4) & 15u], Q4G_LUT_H[(u >> 8) & 15u], Q4G_LUT_H[(u >> 12) & 15u]);
-}
-
 inline half4 decode_q2g_4_pair_h(uchar b) {
     return half4(Q2G_PAIR_H[b & 15u], Q2G_PAIR_H[b >> 4]);
 }
@@ -69,15 +55,6 @@ inline void decode_q3g_8_blk_f(device const uint* blk3, uint w_off, uint sh, boo
     uint v = two_w ? ((p[0] >> sh) | (p[1] << (32u - sh))) : (p[0] >> sh);
     lo = float4(float2(Q3G_PAIR_H[v & 63u]), float2(Q3G_PAIR_H[(v >> 6) & 63u]));
     hi = float4(float2(Q3G_PAIR_H[(v >> 12) & 63u]), float2(Q3G_PAIR_H[(v >> 18) & 63u]));
-}
-
-inline uint nearest_q4g(float u) {
-    uint lo = 0u;
-    if (u >= 0.0f) lo = 8u;
-    if (u >= 0.5f * (Q4G_LUT[lo + 3u] + Q4G_LUT[lo + 4u])) lo += 4u;
-    if (u >= 0.5f * (Q4G_LUT[lo + 1u] + Q4G_LUT[lo + 2u])) lo += 2u;
-    if (u >= 0.5f * (Q4G_LUT[lo + 0u] + Q4G_LUT[lo + 1u])) lo += 1u;
-    return lo;
 }
 
 inline uint nearest_q3g(float u) {
@@ -116,8 +93,17 @@ kernel void quantize_bf16_to_qh4(
     }
     q = nearest_q4g(v / sc);
     float c = Q4G_LUT[q];
+    float num = simd_sum(v * c);
     float den = simd_sum(c * c);
-    float final_sc = (den > 1e-12f) ? (simd_sum(v * c) / den) : sc;
+    float final_sc = (den > 1e-12f) ? (num / den) : sc;
+    // Basalt UNSHRINK variance-preserving scale correction (head_proxy.cuh):
+    // MMSE projection shrinks ||w_hat||^2 = ||w||^2 * cos^2(theta); pow(ww/wr, 0.5*alpha) restores energy.
+    float unshrink = as_type<float>(P.M);
+    if (unshrink > 1e-4f && final_sc > 1e-12f && num > 1e-12f) {
+        float ww = simd_sum(v * v);
+        float wr = final_sc * num;
+        if (ww > wr) final_sc *= pow(ww / wr, 0.5f * unshrink);
+    }
 
     uint q_hi = simd_shuffle_down(q, 1u);
     if ((lane & 1u) == 0u) {
@@ -153,8 +139,15 @@ kernel void quantize_mxfp4_to_qh3(
     }
     q = nearest_q3g(v / sc);
     float c = Q3G_LUT[q];
+    float num = simd_sum(v * c);
     float den = simd_sum(c * c);
-    float final_sc = (den > 1e-12f) ? (simd_sum(v * c) / den) : sc;
+    float final_sc = (den > 1e-12f) ? (num / den) : sc;
+    float unshrink = as_type<float>(P.M);
+    if (unshrink > 1e-4f && final_sc > 1e-12f && num > 1e-12f) {
+        float ww = simd_sum(v * v);
+        float wr = final_sc * num;
+        if (ww > wr) final_sc *= pow(ww / wr, 0.5f * unshrink);
+    }
 
     uint bitpos = lane * 3u;
     uint w0_part = (bitpos < 32u) ? (q << bitpos) : 0u;
@@ -200,8 +193,15 @@ kernel void quantize_mxfp4_to_qh2(
     }
     q = nearest_q2g(v / sc);
     float c = Q2G_LUT[q];
+    float num = simd_sum(v * c);
     float den = simd_sum(c * c);
-    float final_sc = (den > 1e-12f) ? (simd_sum(v * c) / den) : sc;
+    float final_sc = (den > 1e-12f) ? (num / den) : sc;
+    float unshrink = as_type<float>(P.M);
+    if (unshrink > 1e-4f && final_sc > 1e-12f && num > 1e-12f) {
+        float ww = simd_sum(v * v);
+        float wr = final_sc * num;
+        if (ww > wr) final_sc *= pow(ww / wr, 0.5f * unshrink);
+    }
 
     uint q1 = simd_shuffle_down(q, 1u);
     uint q2 = simd_shuffle_down(q, 2u);

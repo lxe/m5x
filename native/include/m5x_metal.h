@@ -77,7 +77,7 @@ typedef struct {
     uint32_t moe_quant_mode;   // 0=MXFP4 lossless (4.25bpw), 1=QH3 (3.5bpw), 2=QH25 (w1=QH2, w2=QH3)
     float    swift_thresh;     // 0.0=off; >0=Verify-Consensus singleton-tail pruning
     uint32_t safe_draft_k;     // 0=off; 1..10=SafeHighK(10/k); 100+k=distance-decaying SafeHighK
-    bool     kv_int8;          // true=per-token symmetric INT8 DSA/MTP KV & indexer cache
+    uint32_t kv_mode;          // 0=BF16, 1=INT8, 2=H256-K8V5 (Q8_0 K + Q5_1 V), 3=H256-QH4 (4.5bpw)
     bool     enable_profile;
 
     // Optional calibrated draft vocabulary shortlist for fast MTP head

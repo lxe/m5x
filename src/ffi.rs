@@ -60,7 +60,7 @@ struct RawConfig {
     moe_quant_mode: u32,
     swift_thresh: f32,
     safe_draft_k: u32,
-    kv_int8: bool,
+    kv_mode: u32,
     enable_profile: bool,
     shortlist_ids: *const i32,
     shortlist_len: u32,
@@ -185,7 +185,7 @@ pub struct EngineOptions {
     pub moe_quant_mode: u32,
     pub swift_thresh: f32,
     pub safe_draft_k: u32,
-    pub kv_int8: bool,
+    pub kv_mode: u32,
     pub enable_profile: bool,
 }
 
@@ -275,7 +275,7 @@ impl M5xEngine {
             moe_quant_mode: opts.moe_quant_mode,
             swift_thresh: opts.swift_thresh,
             safe_draft_k: opts.safe_draft_k,
-            kv_int8: opts.kv_int8,
+            kv_mode: opts.kv_mode,
             enable_profile: opts.enable_profile,
             shortlist_ids: sl_ptr,
             shortlist_len: sl_len,

@@ -595,20 +595,24 @@ where
     for m in 1..=12 {
         ema_fwd[m] = 8.0 + 1.4 * ((m - 1) as f64);
     }
+    let mut fwd_seen = [0u32; 13];
+    let mut spec_round: u32 = 0;
     let mut ema_draft_ms: f64 = 1.8;
     let mut ema_acc: f32 = 2.5;
-    // 8-bin empirical confidence calibration (mined from Basalt draft_cum.hpp / draft_policy.hpp):
-    // Maps raw MTP top-1 probability into decayed (obs_acc, obs_tot) bins with empirical priors!
-    const CONF_PRIORS: [f32; 8] = [0.20, 0.42, 0.60, 0.74, 0.84, 0.92, 0.96, 0.99];
-    let mut bin_acc = [0.0f32; 8];
-    let mut bin_tot = [0.0f32; 8];
-    for i in 0..8 {
-        bin_tot[i] = 2.0;
-        bin_acc[i] = 2.0 * CONF_PRIORS[i];
-    }
+    // Exact Basalt DraftPolicy::chance_rate (src/spec/draft_policy.cpp):
+    // 9 fine bins near 1.0 + continuous stated-probability Bayesian shrinkage prior (weight 10, decay 0.98)
+    // + stale-window probing when joint acceptance >= 0.85.
+    const CHANCE_EDGES: [f32; 8] = [0.30, 0.50, 0.70, 0.80, 0.90, 0.95, 0.98, 0.995];
+    const CHANCE_PRIOR_N: f64 = 10.0;
+    const CHANCE_DECAY: f64 = 0.98;
+    let mut bin_ok = [0.0f64; 9];
+    let mut bin_n = [0.0f64; 9];
     let conf_bin = |p: f32| -> usize {
-        if p < 0.30 { 0 } else if p < 0.50 { 1 } else if p < 0.70 { 2 } else if p < 0.80 { 3 }
-        else if p < 0.90 { 4 } else if p < 0.95 { 5 } else if p < 0.99 { 6 } else { 7 }
+        let mut b = 0usize;
+        while b < 8 && p >= CHANCE_EDGES[b] {
+            b += 1;
+        }
+        b
     };
     let mut copy_lock: u32 = 0;
 
@@ -668,16 +672,26 @@ where
                         let mut exp_tok = 1.0f64;
                         let mut best_k: usize = 1;
                         let mut best_rate = 0.0f64;
+                        let mut cum_arr = [0.0f64; 12];
                         for k in 0..max_d {
+                            let c = (mtp_conf[k] as f64).clamp(0.02, 0.995);
                             let bi = conf_bin(mtp_conf[k]);
-                            let pk = (bin_acc[bi] / bin_tot[bi].max(1e-3)).clamp(0.02, 0.99) as f64;
+                            let pk = ((bin_ok[bi] + CHANCE_PRIOR_N * c) / (bin_n[bi] + CHANCE_PRIOR_N)).clamp(0.02, 0.995);
                             cum_p *= pk;
+                            cum_arr[k] = cum_p;
                             exp_tok += cum_p;
                             let m_tot = (k + 2).min(12);
                             let rate = exp_tok / (ema_draft_ms + ema_fwd[m_tot]);
                             if rate > best_rate {
                                 best_rate = rate;
                                 best_k = k + 1;
+                            }
+                        }
+                        if best_k < max_d && best_k + 2 <= 12 {
+                            let m_next = best_k + 2;
+                            let stale = fwd_seen[m_next] == 0 || spec_round.saturating_sub(fwd_seen[m_next]) > 64;
+                            if stale && cum_arr[best_k] >= 0.85 {
+                                best_k += 1;
                             }
                         }
                         let mut dvec = mtp_drafts[..best_k].to_vec();
@@ -748,16 +762,26 @@ where
                             let mut exp_tok = 1.0f64;
                             let mut best_k: usize = 1;
                             let mut best_rate = 0.0f64;
+                            let mut cum_arr = [0.0f64; 12];
                             for k in 0..max_d {
+                                let c = (mtp_conf[k] as f64).clamp(0.02, 0.995);
                                 let bi = conf_bin(mtp_conf[k]);
-                                let pk = (bin_acc[bi] / bin_tot[bi].max(1e-3)).clamp(0.02, 0.99) as f64;
+                                let pk = ((bin_ok[bi] + CHANCE_PRIOR_N * c) / (bin_n[bi] + CHANCE_PRIOR_N)).clamp(0.02, 0.995);
                                 cum_p *= pk;
+                                cum_arr[k] = cum_p;
                                 exp_tok += cum_p;
                                 let m_tot = (k + 2).min(12);
                                 let rate = exp_tok / (ema_draft_ms + ema_fwd[m_tot]);
                                 if rate > best_rate {
                                     best_rate = rate;
                                     best_k = k + 1;
+                                }
+                            }
+                            if best_k < max_d && best_k + 2 <= 12 {
+                                let m_next = best_k + 2;
+                                let stale = fwd_seen[m_next] == 0 || spec_round.saturating_sub(fwd_seen[m_next]) > 64;
+                                if stale && cum_arr[best_k] >= 0.85 {
+                                    best_k += 1;
                                 }
                             }
                             (mtp_drafts[..best_k].to_vec(), false, mtp_conf[..best_k].to_vec())
@@ -798,7 +822,9 @@ where
                 stats.verify_steps += 1;
 
                 // Update monotone EMA verify-latency curve!
+                spec_round = spec_round.saturating_add(1);
                 if m_ver <= 12 && v_ms > 1.0 && v_ms < 250.0 {
+                    fwd_seen[m_ver] = spec_round;
                     ema_fwd[m_ver] = 0.80 * ema_fwd[m_ver] + 0.20 * v_ms;
                     for j in (m_ver + 1)..=12 {
                         if ema_fwd[j] < ema_fwd[j - 1] + 0.6 {
@@ -867,14 +893,14 @@ where
                         let eval_n = (n_acc + 1).min(used_conf.len()).min(if use_tree { 2 } else { 12 });
                         for k in 0..eval_n {
                             let bi = conf_bin(used_conf[k]);
-                            let hit = if k < n_acc { 1.0f32 } else { 0.0f32 };
-                            bin_acc[bi] = 0.95 * bin_acc[bi] + hit;
-                            bin_tot[bi] = 0.95 * bin_tot[bi] + 1.0;
+                            let hit = if k < n_acc { 1.0f64 } else { 0.0f64 };
+                            bin_ok[bi] = CHANCE_DECAY * bin_ok[bi] + hit;
+                            bin_n[bi] = CHANCE_DECAY * bin_n[bi] + 1.0;
                         }
                     } else if !used_conf.is_empty() {
                         let bi = conf_bin(used_conf[0]);
-                        bin_acc[bi] = 0.95 * bin_acc[bi];
-                        bin_tot[bi] = 0.95 * bin_tot[bi] + 1.0;
+                        bin_ok[bi] = CHANCE_DECAY * bin_ok[bi];
+                        bin_n[bi] = CHANCE_DECAY * bin_n[bi] + 1.0;
                     }
                 }
                 if !use_burst {

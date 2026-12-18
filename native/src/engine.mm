@@ -25,7 +25,7 @@ struct GdpCommitParams  { uint32_t n_layers, n_keep, H, K_dim, V_dim, num_hh, C_
 struct GdpONormParams   { uint32_t M, H, V_dim; float eps; uint32_t h32_out, pad; };
 struct DsaKvParams      { uint32_t M, q_dim, kv_dim, start_pos; };
 struct DsaIdxParams     { uint32_t M, H, D, seq_len, start_pos, topk; float weight_scale; uint32_t is_prefill; };
-struct DsaAttnParams    { uint32_t M, H, D, seq_len, start_pos, topk, use_sparse, n_splits; float scale; uint32_t h32_out, pad0, pad1; };
+struct DsaAttnParams    { uint32_t M, H, D, seq_len, start_pos, topk, use_sparse, n_splits; float scale; uint32_t h32_out, pad0, kv_mode; };
 struct MoeGateParams    { uint32_t M, E, K, topk; float route_scale, swift_thresh; uint32_t bias_on_logits, safe_draft_k; };
 struct GdpFusedParams   { uint32_t M, H, num_hh, q_dim, k_dim, v_dim, C_conv, row_stride; float q_scale, lb, norm_eps; uint32_t has_lb, is_spec_verify, h32_out, pad0, pad1; };
 struct MoeParams        { uint32_t M, N, K, topk, num_pairs; float clamp_scale, inv_clamp_scale; uint32_t pad; };
@@ -233,7 +233,13 @@ static DenseWeight load_dense_stacked(MetalCtx& mtl, const SafetensorsRepo& repo
         // mode == 2: On-GPU load-time BF16 -> H32 + Lloyd-Max QH4 (4.50 bpw)
         dw.w = mtl.alloc_private_ro(size_t(N) * (K / 2u));
         dw.s = mtl.alloc_private_ro(size_t(N) * (K / 32u) * 2ULL);
-        GemmParams QP{1u, N, K, 0u};
+        static float g_q4_unshrink = [](){
+            const char* e = std::getenv("M5X_QH4_UNSHRINK");
+            if (!e) e = std::getenv("M5X_UNSHRINK");
+            return e ? std::strtof(e, nullptr) : 1.0f;
+        }();
+        uint32_t u_bits = 0u; std::memcpy(&u_bits, &g_q4_unshrink, 4);
+        GemmParams QP{u_bits, N, K, 0u};
         id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         mtl.set_pso(enc, PSO_quantize_bf16_to_qh4);
@@ -318,8 +324,14 @@ static void load_mxfp4_expert_tensor(
                 uint32_t ec = std::min(chunk_e, E - e0);
                 uint32_t rows = ec * N;
                 static float g_q3_gain = [](){ const char* e = std::getenv("M5X_QH3_GAIN"); return e ? std::strtof(e, nullptr) : 1.0f; }();
+                static float g_q3_unshrink = [](){
+                    const char* e = std::getenv("M5X_QH3_UNSHRINK");
+                    if (!e) e = std::getenv("M5X_UNSHRINK");
+                    return e ? std::strtof(e, nullptr) : 1.0f;
+                }();
                 uint32_t g_bits = 0u; std::memcpy(&g_bits, &g_q3_gain, 4);
-                GemmParams QP{1u, rows, K, g_bits};
+                uint32_t u_bits = 0u; std::memcpy(&u_bits, &g_q3_unshrink, 4);
+                GemmParams QP{u_bits, rows, K, g_bits};
                 id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 mtl.set_pso(enc, PSO_quantize_mxfp4_to_qh3);
@@ -342,8 +354,14 @@ static void load_mxfp4_expert_tensor(
                 uint32_t ec = std::min(chunk_e, E - e0);
                 uint32_t rows = ec * N;
                 static float g_q2_gain = [](){ const char* e = std::getenv("M5X_QH2_GAIN"); return e ? std::strtof(e, nullptr) : 1.0f; }();
+                static float g_q2_unshrink = [](){
+                    const char* e = std::getenv("M5X_QH2_UNSHRINK");
+                    if (!e) e = std::getenv("M5X_UNSHRINK");
+                    return e ? std::strtof(e, nullptr) : 0.0f;
+                }();
                 uint32_t g_bits = 0u; std::memcpy(&g_bits, &g_q2_gain, 4);
-                GemmParams QP{1u, rows, K, g_bits};
+                uint32_t u_bits = 0u; std::memcpy(&u_bits, &g_q2_unshrink, 4);
+                GemmParams QP{u_bits, rows, K, g_bits};
                 id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 mtl.set_pso(enc, PSO_quantize_mxfp4_to_qh2);
@@ -392,7 +410,22 @@ struct M5xEngine {
     uint32_t max_seq = 65536, max_chunk = 2048;
     uint32_t dense_quant = 0, head_quant = 0, moe_quant = 0;
     float    swift_thresh = 0.0f;
-    bool     kv_int8 = false;
+    uint32_t kv_mode = 0; // 0=BF16, 1=INT8, 2=H256-K8V5, 3=H256-QH4
+    size_t kv_k_row_bytes() const {
+        if (kv_mode == 0) return size_t(head_dim) * 2u;
+        if (kv_mode == 3) return size_t(head_dim) / 2u; // 128 B
+        return size_t(head_dim);                        // 256 B (INT8 / K8V5 K)
+    }
+    size_t kv_v_row_bytes() const {
+        if (kv_mode == 0) return size_t(head_dim) * 2u;
+        if (kv_mode == 1) return size_t(head_dim);      // 256 B
+        if (kv_mode == 2) return 160u;                  // 128 B nibbles + 32 B 5th bits (Q5_1)
+        return size_t(head_dim) / 2u;                   // 128 B (QH4)
+    }
+    size_t kv_k_sc_elems() const { return kv_mode == 0 ? 0u : (kv_mode == 1 ? 1u : 8u); }
+    size_t kv_v_sc_elems() const { return kv_mode == 0 ? 0u : (kv_mode == 1 ? 1u : (kv_mode == 2 ? 16u : 8u)); }
+    size_t kv_idx_row_bytes() const { return kv_mode == 0 ? (size_t(dsa_idx_D) * 2u) : size_t(dsa_idx_D); }
+    size_t kv_idx_sc_elems() const { return kv_mode == 0 ? 0u : 1u; }
     bool     use_nax_dsa = true;
     bool     use_gdp_mega = true;
     uint32_t safe_draft_k = 0u;
@@ -847,8 +880,24 @@ struct M5xEngine {
         // Slot 2: dsa_kv_write + idx_k_norm_write + idx_wq_b (+ optional Shortcut MoE H32 & router select)
         {
             m5x::DsaKvParams kp{M, q_dim, kv_dim, start_pos};
-            if (kv_int8) {
+            if (kv_mode == 1u) {
                 mtl.set_pso(enc, m5x::PSO_dsa_kv_write_i8);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_bytes(enc, &kp, sizeof(kp), 5);
+            } else if (kv_mode == 2u) {
+                mtl.set_pso(enc, m5x::PSO_dsa_kv_write_k8v5);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_bytes(enc, &kp, sizeof(kp), 5);
+            } else if (kv_mode == 3u) {
+                mtl.set_pso(enc, m5x::PSO_dsa_kv_write_qh4);
                 mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
                 mtl.set_buf(enc, kv.k_cache, 0, 1);
                 mtl.set_buf(enc, kv.v_cache, 0, 2);
@@ -867,7 +916,7 @@ struct M5xEngine {
         if (has_indexer) {
             m5x::DsaIdxParams ip{M, dsa_idx_H, dsa_idx_D, seq_len, start_pos, dsa_topk,
                                  1.0f / std::sqrt(float(dsa_idx_D * dsa_idx_H)), M > 12u ? 1u : 0u};
-            if (kv_int8) {
+            if (kv_mode > 0u) {
                 mtl.set_pso(enc, m5x::PSO_dsa_idx_k_norm_write_i8);
                 mtl.set_buf(enc, idx_wk_buf, 0, 0);
                 mtl.set_buf(enc, idx_k_norm_w, 0, 1);
@@ -907,7 +956,7 @@ struct M5xEngine {
                 uint32_t idx_flags = (M > 12u ? 1u : 0u) | ((next_tree_b_slot == 3u && m0 == 0u) ? 2u : 0u);
                 m5x::DsaIdxParams bip{mc, dsa_idx_H, dsa_idx_D, seq_len, start_pos + m0, dsa_topk,
                                       1.0f / std::sqrt(float(dsa_idx_D * dsa_idx_H)), idx_flags};
-                if (kv_int8) {
+                if (kv_mode > 0u) {
                     mtl.set_pso(enc, m5x::PSO_dsa_idx_score_multi_i8);
                     mtl.set_buf(enc, idx_q_buf, size_t(m0) * dsa_idx_H * dsa_idx_D * 2u, 0);
                     mtl.set_buf(enc, idx_wk_buf, size_t(m0) * (dsa_idx_D + dsa_idx_H) * 2u, 1);
@@ -936,7 +985,7 @@ struct M5xEngine {
             }
         }
 
-        // Slot 3 & 4: Metal 4.1 NAX Prefill Attention (M >= 13, BF16) OR Split-KV Flash-Decoding (BF16 / INT8)
+        // Slot 3 & 4: Metal 4.1 NAX Prefill Attention (M >= 13, ALL KV modes!) OR Split-KV Flash-Decoding
         uint32_t eff_topk = dsa_topk + (need_sparse ? reuse_extra_k : 0u);
         uint32_t n_keys_eff = need_sparse ? eff_topk : seq_len;
         uint32_t n_splits = 1u;
@@ -948,17 +997,30 @@ struct M5xEngine {
             M, n_heads, head_dim, seq_len, start_pos, eff_topk,
             need_sparse ? 1u : 0u, n_splits,
             1.0f / std::sqrt(float(head_dim)),
-            (wo.mode == 2) ? 1u : 0u, next_tree_b_slot, 0u
+            (wo.mode == 2) ? 1u : 0u, next_tree_b_slot, kv_mode
         };
-        if (!kv_int8 && use_nax_dsa && M >= 13u) {
-            mtl.set_pso(enc, m5x::PSO_dsa_attn_nax_prefill);
-            mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
-            mtl.set_buf(enc, kv.k_cache, 0, 1);
-            mtl.set_buf(enc, kv.v_cache, 0, 2);
-            mtl.set_buf(enc, idx_topk, 0, 3);
-            mtl.set_buf(enc, dsa_o_buf, 0, 4);
-            mtl.set_buf(enc, dsa_oh_buf, 0, 5);
-            mtl.set_bytes(enc, &ap, sizeof(ap), 6);
+        if (use_nax_dsa && M >= 13u) {
+            if (kv_mode == 0u) {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_nax_prefill);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, idx_topk, 0, 3);
+                mtl.set_buf(enc, dsa_o_buf, 0, 4);
+                mtl.set_buf(enc, dsa_oh_buf, 0, 5);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 6);
+            } else {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_nax_prefill_kv);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_buf(enc, idx_topk, 0, 5);
+                mtl.set_buf(enc, dsa_o_buf, 0, 6);
+                mtl.set_buf(enc, dsa_oh_buf, 0, 7);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 8);
+            }
             mtl.disp_tg(enc, MTLSizeMake((n_heads + 15u) / 16u, M, 1), MTLSizeMake(128, 1, 1));
             if (sc_moe) moe_stage_w1(enc, *sc_moe, M);
             mtl.barrier(enc);
@@ -968,8 +1030,30 @@ struct M5xEngine {
                 mtl.barrier(enc);
             }
         } else {
-            if (kv_int8) {
+            if (kv_mode == 1u) {
                 mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_i8);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_buf(enc, idx_topk, 0, 5);
+                mtl.set_buf(enc, dsa_part_O, 0, 6);
+                mtl.set_buf(enc, dsa_part_ml, 0, 7);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 8);
+            } else if (kv_mode == 2u) {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_k8v5);
+                mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
+                mtl.set_buf(enc, kv.k_cache, 0, 1);
+                mtl.set_buf(enc, kv.v_cache, 0, 2);
+                mtl.set_buf(enc, kv.k_scale, 0, 3);
+                mtl.set_buf(enc, kv.v_scale, 0, 4);
+                mtl.set_buf(enc, idx_topk, 0, 5);
+                mtl.set_buf(enc, dsa_part_O, 0, 6);
+                mtl.set_buf(enc, dsa_part_ml, 0, 7);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 8);
+            } else if (kv_mode == 3u) {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_qh4);
                 mtl.set_buf(enc, dsa_qkv_buf, 0, 0);
                 mtl.set_buf(enc, kv.k_cache, 0, 1);
                 mtl.set_buf(enc, kv.v_cache, 0, 2);
@@ -993,14 +1077,24 @@ struct M5xEngine {
             if (sc_moe) moe_stage_w1(enc, *sc_moe, M);
             mtl.barrier(enc);
 
-            // Slot 4: Split-KV merge (+ optional Shortcut MoE H32_mid or routed w2)
-            mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_merge);
-            mtl.set_buf(enc, dsa_part_O, 0, 0);
-            mtl.set_buf(enc, dsa_part_ml, 0, 1);
-            mtl.set_buf(enc, dsa_o_buf, 0, 2);
-            mtl.set_buf(enc, dsa_oh_buf, 0, 3);
-            mtl.set_bytes(enc, &ap, sizeof(ap), 4);
-            mtl.disp_tg(enc, MTLSizeMake(n_heads, M, 1), MTLSizeMake(64, 1, 1));
+            // Slot 4: Split-KV merge (+ inverse H256 when kv_mode >= 2!)
+            if (kv_mode >= 2u) {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_merge_rot);
+                mtl.set_buf(enc, dsa_part_O, 0, 0);
+                mtl.set_buf(enc, dsa_part_ml, 0, 1);
+                mtl.set_buf(enc, dsa_o_buf, 0, 2);
+                mtl.set_buf(enc, dsa_oh_buf, 0, 3);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 4);
+                mtl.disp_tg(enc, MTLSizeMake(n_heads, M, 1), MTLSizeMake(32, 1, 1));
+            } else {
+                mtl.set_pso(enc, m5x::PSO_dsa_attn_splitkv_merge);
+                mtl.set_buf(enc, dsa_part_O, 0, 0);
+                mtl.set_buf(enc, dsa_part_ml, 0, 1);
+                mtl.set_buf(enc, dsa_o_buf, 0, 2);
+                mtl.set_buf(enc, dsa_oh_buf, 0, 3);
+                mtl.set_bytes(enc, &ap, sizeof(ap), 4);
+                mtl.disp_tg(enc, MTLSizeMake(n_heads, M, 1), MTLSizeMake(64, 1, 1));
+            }
             if (sc_moe) {
                 if (sc_moe->moe_mode != 0u) moe_stage_h32_mid(enc, *sc_moe, M);
                 else moe_stage_w2(enc, *sc_moe, M);
@@ -1515,7 +1609,7 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->head_quant = cfg->head_quant_mode;
     eng->moe_quant = cfg->moe_quant_mode;
     eng->swift_thresh = cfg->swift_thresh;
-    eng->kv_int8 = cfg->kv_int8;
+    eng->kv_mode = cfg->kv_mode;
     {
         const char* no_nax = std::getenv("M5X_NO_NAX_DSA");
         eng->use_nax_dsa = !(no_nax && no_nax[0] == '1');
@@ -1536,8 +1630,9 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     const char* dq_str = (eng->dense_quant == 0) ? "BF16(lossless)" : (eng->dense_quant == 1) ? "Q8_0" : "QH4";
     const char* hq_str = (eng->head_quant == 0)  ? "BF16(lossless)" : (eng->head_quant == 1)  ? "Q8_0" : "QH4";
     const char* mq_str = (eng->moe_quant == 0)   ? "MXFP4(lossless)": (eng->moe_quant == 1)   ? "QH3"  : "QH25";
+    const char* kv_str = (eng->kv_mode == 3u) ? "H256-QH4" : (eng->kv_mode == 2u) ? "H256-K8V5" : (eng->kv_mode == 1u) ? "INT8" : "BF16";
     std::fprintf(stderr, "[m5x] Loading D=%u blocks=%u | dense=%s head=%s moe=%s kv=%s swift=%.2f safeK=%u ctx=%u\n",
-                 eng->D, cfg->n_blocks, dq_str, hq_str, mq_str, eng->kv_int8 ? "INT8" : "BF16", eng->swift_thresh, eng->safe_draft_k, eng->max_seq);
+                 eng->D, cfg->n_blocks, dq_str, hq_str, mq_str, kv_str, eng->swift_thresh, eng->safe_draft_k, eng->max_seq);
 
     // 1. Embeddings, Wide Readout, Final Norm, LM Head
     eng->tok_embeddings = m5x::load_buf_ro(eng->mtl, eng->repo, "tok_embeddings.weight");
@@ -1718,7 +1813,7 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
                 if (smode == 2u) {
                     mtp.shortlist_head.w = eng->mtl.alloc_private_ro(size_t(mtp.shortlist_len) * (eng->D / 2u));
                     mtp.shortlist_head.s = eng->mtl.alloc_private_ro(size_t(mtp.shortlist_len) * (eng->D / 32u) * 2u);
-                    m5x::GemmParams QP{1u, mtp.shortlist_len, eng->D, 0u};
+                    m5x::GemmParams QP{0u, mtp.shortlist_len, eng->D, 0u};
                     id<MTLCommandBuffer> cb = [eng->mtl.queue commandBufferWithUnretainedReferences];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     eng->mtl.set_pso(enc, m5x::PSO_quantize_bf16_to_qh4);
@@ -1751,26 +1846,31 @@ M5xEngine* m5x_create(const M5xConfig* cfg) {
     eng->all_rep_beta = eng->mtl.alloc_private_rw(size_t(eng->n_gdp_layers) * eng->max_spec_M * eng->gdp_H * eng->gdp_hh * sizeof(float));
     eng->all_conv_win = eng->mtl.alloc_private_rw(size_t(eng->n_gdp_layers) * (3u + eng->max_spec_M) * eng->gdp_conv_dim * 2u);
 
-    const size_t kv_eb = eng->kv_int8 ? 1u : 2u;
+    const size_t k_rb = eng->kv_k_row_bytes();
+    const size_t v_rb = eng->kv_v_row_bytes();
+    const size_t i_rb = eng->kv_idx_row_bytes();
+    const size_t k_sc = eng->kv_k_sc_elems();
+    const size_t v_sc = eng->kv_v_sc_elems();
+    const size_t i_sc = eng->kv_idx_sc_elems();
     eng->dsa_kv.resize(eng->n_dsa_layers);
     for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
-        eng->dsa_kv[i].k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
-        eng->dsa_kv[i].v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
-        eng->dsa_kv[i].idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->dsa_idx_D * kv_eb);
-        if (eng->kv_int8) {
-            eng->dsa_kv[i].k_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
-            eng->dsa_kv[i].v_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
-            eng->dsa_kv[i].idx_k_scale = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+        eng->dsa_kv[i].k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * k_rb);
+        eng->dsa_kv[i].v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * v_rb);
+        eng->dsa_kv[i].idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * i_rb);
+        if (eng->kv_mode > 0u) {
+            eng->dsa_kv[i].k_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * k_sc * 2u);
+            eng->dsa_kv[i].v_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * v_sc * 2u);
+            eng->dsa_kv[i].idx_k_scale = eng->mtl.alloc_shared(size_t(eng->max_seq) * i_sc * 2u);
         }
     }
     if (eng->mtp.loaded) {
-        eng->mtp_kv.k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
-        eng->mtp_kv.v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->head_dim * kv_eb);
-        eng->mtp_kv.idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * eng->dsa_idx_D * kv_eb);
-        if (eng->kv_int8) {
-            eng->mtp_kv.k_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
-            eng->mtp_kv.v_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
-            eng->mtp_kv.idx_k_scale = eng->mtl.alloc_shared(size_t(eng->max_seq) * 2u);
+        eng->mtp_kv.k_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * k_rb);
+        eng->mtp_kv.v_cache     = eng->mtl.alloc_shared(size_t(eng->max_seq) * v_rb);
+        eng->mtp_kv.idx_k_cache = eng->mtl.alloc_shared(size_t(eng->max_seq) * i_rb);
+        if (eng->kv_mode > 0u) {
+            eng->mtp_kv.k_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * k_sc * 2u);
+            eng->mtp_kv.v_scale     = eng->mtl.alloc_shared(size_t(eng->max_seq) * v_sc * 2u);
+            eng->mtp_kv.idx_k_scale = eng->mtl.alloc_shared(size_t(eng->max_seq) * i_sc * 2u);
         }
     }
 
@@ -2646,23 +2746,26 @@ void m5x_commit_and_draft_mtp(
     const bool branch_b = eng->next_commit_branch_b;
     eng->next_commit_branch_b = false;
     if (branch_b && cur_pos + 3u < eng->max_seq) {
-        const size_t eb = eng->kv_int8 ? 1u : 2u;
-        const size_t kv_row = size_t(eng->head_dim) * eb;
-        const size_t idx_row = size_t(eng->dsa_idx_D) * eb;
+        const size_t k_row = eng->kv_k_row_bytes();
+        const size_t v_row = eng->kv_v_row_bytes();
+        const size_t idx_row = eng->kv_idx_row_bytes();
+        const size_t k_sc = eng->kv_k_sc_elems();
+        const size_t v_sc = eng->kv_v_sc_elems();
+        const size_t i_sc = eng->kv_idx_sc_elems();
         for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
             uint8_t* kp = (uint8_t*)[eng->dsa_kv[i].k_cache contents];
             uint8_t* vp = (uint8_t*)[eng->dsa_kv[i].v_cache contents];
             uint8_t* ip = (uint8_t*)[eng->dsa_kv[i].idx_k_cache contents];
-            std::memcpy(kp + size_t(cur_pos + 1u) * kv_row, kp + size_t(cur_pos + 3u) * kv_row, kv_row);
-            std::memcpy(vp + size_t(cur_pos + 1u) * kv_row, vp + size_t(cur_pos + 3u) * kv_row, kv_row);
+            std::memcpy(kp + size_t(cur_pos + 1u) * k_row, kp + size_t(cur_pos + 3u) * k_row, k_row);
+            std::memcpy(vp + size_t(cur_pos + 1u) * v_row, vp + size_t(cur_pos + 3u) * v_row, v_row);
             std::memcpy(ip + size_t(cur_pos + 1u) * idx_row, ip + size_t(cur_pos + 3u) * idx_row, idx_row);
-            if (eng->kv_int8) {
+            if (eng->kv_mode > 0u) {
                 uint16_t* ks = (uint16_t*)[eng->dsa_kv[i].k_scale contents];
                 uint16_t* vs = (uint16_t*)[eng->dsa_kv[i].v_scale contents];
                 uint16_t* is = (uint16_t*)[eng->dsa_kv[i].idx_k_scale contents];
-                ks[cur_pos + 1u] = ks[cur_pos + 3u];
-                vs[cur_pos + 1u] = vs[cur_pos + 3u];
-                is[cur_pos + 1u] = is[cur_pos + 3u];
+                std::memcpy(ks + size_t(cur_pos + 1u) * k_sc, ks + size_t(cur_pos + 3u) * k_sc, k_sc * 2u);
+                std::memcpy(vs + size_t(cur_pos + 1u) * v_sc, vs + size_t(cur_pos + 3u) * v_sc, v_sc * 2u);
+                std::memcpy(is + size_t(cur_pos + 1u) * i_sc, is + size_t(cur_pos + 3u) * i_sc, i_sc * 2u);
             }
         }
     }
@@ -2805,23 +2908,26 @@ void m5x_commit_and_seed_mtp(
     const bool branch_b = eng->next_commit_branch_b;
     eng->next_commit_branch_b = false;
     if (branch_b && cur_pos + 3u < eng->max_seq) {
-        const size_t eb = eng->kv_int8 ? 1u : 2u;
-        const size_t kv_row = size_t(eng->head_dim) * eb;
-        const size_t idx_row = size_t(eng->dsa_idx_D) * eb;
+        const size_t k_row = eng->kv_k_row_bytes();
+        const size_t v_row = eng->kv_v_row_bytes();
+        const size_t idx_row = eng->kv_idx_row_bytes();
+        const size_t k_sc = eng->kv_k_sc_elems();
+        const size_t v_sc = eng->kv_v_sc_elems();
+        const size_t i_sc = eng->kv_idx_sc_elems();
         for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
             uint8_t* kp = (uint8_t*)[eng->dsa_kv[i].k_cache contents];
             uint8_t* vp = (uint8_t*)[eng->dsa_kv[i].v_cache contents];
             uint8_t* ip = (uint8_t*)[eng->dsa_kv[i].idx_k_cache contents];
-            std::memcpy(kp + size_t(cur_pos + 1u) * kv_row, kp + size_t(cur_pos + 3u) * kv_row, kv_row);
-            std::memcpy(vp + size_t(cur_pos + 1u) * kv_row, vp + size_t(cur_pos + 3u) * kv_row, kv_row);
+            std::memcpy(kp + size_t(cur_pos + 1u) * k_row, kp + size_t(cur_pos + 3u) * k_row, k_row);
+            std::memcpy(vp + size_t(cur_pos + 1u) * v_row, vp + size_t(cur_pos + 3u) * v_row, v_row);
             std::memcpy(ip + size_t(cur_pos + 1u) * idx_row, ip + size_t(cur_pos + 3u) * idx_row, idx_row);
-            if (eng->kv_int8) {
+            if (eng->kv_mode > 0u) {
                 uint16_t* ks = (uint16_t*)[eng->dsa_kv[i].k_scale contents];
                 uint16_t* vs = (uint16_t*)[eng->dsa_kv[i].v_scale contents];
                 uint16_t* is = (uint16_t*)[eng->dsa_kv[i].idx_k_scale contents];
-                ks[cur_pos + 1u] = ks[cur_pos + 3u];
-                vs[cur_pos + 1u] = vs[cur_pos + 3u];
-                is[cur_pos + 1u] = is[cur_pos + 3u];
+                std::memcpy(ks + size_t(cur_pos + 1u) * k_sc, ks + size_t(cur_pos + 3u) * k_sc, k_sc * 2u);
+                std::memcpy(vs + size_t(cur_pos + 1u) * v_sc, vs + size_t(cur_pos + 3u) * v_sc, v_sc * 2u);
+                std::memcpy(is + size_t(cur_pos + 1u) * i_sc, is + size_t(cur_pos + 3u) * i_sc, i_sc * 2u);
             }
         }
     }
@@ -2999,46 +3105,51 @@ void m5x_save_snapshot(M5xEngine* eng, const int32_t* seq, uint32_t len, bool mt
     snap.gdp_conv.resize(c_elems);
     std::memcpy(snap.gdp_conv.data(), [eng->all_gdp_conv contents], c_elems * sizeof(uint16_t));
 
-    const size_t kv_eb = eng->kv_int8 ? 1u : 2u;
+    const size_t k_rb = eng->kv_k_row_bytes();
+    const size_t v_rb = eng->kv_v_row_bytes();
+    const size_t i_rb = eng->kv_idx_row_bytes();
+    const size_t k_sc = eng->kv_k_sc_elems();
+    const size_t v_sc = eng->kv_v_sc_elems();
+    const size_t i_sc = eng->kv_idx_sc_elems();
     snap.dsa_k.resize(eng->n_dsa_layers);
     snap.dsa_v.resize(eng->n_dsa_layers);
     snap.dsa_idx_k.resize(eng->n_dsa_layers);
-    if (eng->kv_int8) {
+    if (eng->kv_mode > 0u) {
         snap.dsa_k_sc.resize(eng->n_dsa_layers);
         snap.dsa_v_sc.resize(eng->n_dsa_layers);
         snap.dsa_idx_k_sc.resize(eng->n_dsa_layers);
     }
     for (uint32_t i = 0; i < eng->n_dsa_layers; ++i) {
-        snap.dsa_k[i].resize(size_t(len) * eng->head_dim * kv_eb);
-        snap.dsa_v[i].resize(size_t(len) * eng->head_dim * kv_eb);
-        snap.dsa_idx_k[i].resize(size_t(len) * eng->dsa_idx_D * kv_eb);
+        snap.dsa_k[i].resize(size_t(len) * k_rb);
+        snap.dsa_v[i].resize(size_t(len) * v_rb);
+        snap.dsa_idx_k[i].resize(size_t(len) * i_rb);
         std::memcpy(snap.dsa_k[i].data(), [eng->dsa_kv[i].k_cache contents], snap.dsa_k[i].size());
         std::memcpy(snap.dsa_v[i].data(), [eng->dsa_kv[i].v_cache contents], snap.dsa_v[i].size());
         std::memcpy(snap.dsa_idx_k[i].data(), [eng->dsa_kv[i].idx_k_cache contents], snap.dsa_idx_k[i].size());
-        if (eng->kv_int8) {
-            snap.dsa_k_sc[i].resize(len);
-            snap.dsa_v_sc[i].resize(len);
-            snap.dsa_idx_k_sc[i].resize(len);
-            std::memcpy(snap.dsa_k_sc[i].data(), [eng->dsa_kv[i].k_scale contents], size_t(len) * 2u);
-            std::memcpy(snap.dsa_v_sc[i].data(), [eng->dsa_kv[i].v_scale contents], size_t(len) * 2u);
-            std::memcpy(snap.dsa_idx_k_sc[i].data(), [eng->dsa_kv[i].idx_k_scale contents], size_t(len) * 2u);
+        if (eng->kv_mode > 0u) {
+            snap.dsa_k_sc[i].resize(size_t(len) * k_sc);
+            snap.dsa_v_sc[i].resize(size_t(len) * v_sc);
+            snap.dsa_idx_k_sc[i].resize(size_t(len) * i_sc);
+            std::memcpy(snap.dsa_k_sc[i].data(), [eng->dsa_kv[i].k_scale contents], snap.dsa_k_sc[i].size() * 2u);
+            std::memcpy(snap.dsa_v_sc[i].data(), [eng->dsa_kv[i].v_scale contents], snap.dsa_v_sc[i].size() * 2u);
+            std::memcpy(snap.dsa_idx_k_sc[i].data(), [eng->dsa_kv[i].idx_k_scale contents], snap.dsa_idx_k_sc[i].size() * 2u);
         }
     }
     if (eng->mtp.loaded && mtp_seeded && len > 1) {
         uint32_t mlen = len - 1;
-        snap.mtp_k.resize(size_t(mlen) * eng->head_dim * kv_eb);
-        snap.mtp_v.resize(size_t(mlen) * eng->head_dim * kv_eb);
-        snap.mtp_idx_k.resize(size_t(mlen) * eng->dsa_idx_D * kv_eb);
+        snap.mtp_k.resize(size_t(mlen) * k_rb);
+        snap.mtp_v.resize(size_t(mlen) * v_rb);
+        snap.mtp_idx_k.resize(size_t(mlen) * i_rb);
         std::memcpy(snap.mtp_k.data(), [eng->mtp_kv.k_cache contents], snap.mtp_k.size());
         std::memcpy(snap.mtp_v.data(), [eng->mtp_kv.v_cache contents], snap.mtp_v.size());
         std::memcpy(snap.mtp_idx_k.data(), [eng->mtp_kv.idx_k_cache contents], snap.mtp_idx_k.size());
-        if (eng->kv_int8) {
-            snap.mtp_k_sc.resize(mlen);
-            snap.mtp_v_sc.resize(mlen);
-            snap.mtp_idx_k_sc.resize(mlen);
-            std::memcpy(snap.mtp_k_sc.data(), [eng->mtp_kv.k_scale contents], size_t(mlen) * 2u);
-            std::memcpy(snap.mtp_v_sc.data(), [eng->mtp_kv.v_scale contents], size_t(mlen) * 2u);
-            std::memcpy(snap.mtp_idx_k_sc.data(), [eng->mtp_kv.idx_k_scale contents], size_t(mlen) * 2u);
+        if (eng->kv_mode > 0u) {
+            snap.mtp_k_sc.resize(size_t(mlen) * k_sc);
+            snap.mtp_v_sc.resize(size_t(mlen) * v_sc);
+            snap.mtp_idx_k_sc.resize(size_t(mlen) * i_sc);
+            std::memcpy(snap.mtp_k_sc.data(), [eng->mtp_kv.k_scale contents], snap.mtp_k_sc.size() * 2u);
+            std::memcpy(snap.mtp_v_sc.data(), [eng->mtp_kv.v_scale contents], snap.mtp_v_sc.size() * 2u);
+            std::memcpy(snap.mtp_idx_k_sc.data(), [eng->mtp_kv.idx_k_scale contents], snap.mtp_idx_k_sc.size() * 2u);
         }
     }
     eng->snapshots.push_back(std::move(snap));
@@ -3072,7 +3183,7 @@ uint32_t m5x_restore_best_prefix(M5xEngine* eng, const int32_t* prompt_ids, uint
         std::memcpy([eng->dsa_kv[i].k_cache contents], snap.dsa_k[i].data(), snap.dsa_k[i].size());
         std::memcpy([eng->dsa_kv[i].v_cache contents], snap.dsa_v[i].data(), snap.dsa_v[i].size());
         std::memcpy([eng->dsa_kv[i].idx_k_cache contents], snap.dsa_idx_k[i].data(), snap.dsa_idx_k[i].size());
-        if (eng->kv_int8 && i < snap.dsa_k_sc.size()) {
+        if (eng->kv_mode > 0u && i < snap.dsa_k_sc.size()) {
             std::memcpy([eng->dsa_kv[i].k_scale contents], snap.dsa_k_sc[i].data(), snap.dsa_k_sc[i].size() * 2u);
             std::memcpy([eng->dsa_kv[i].v_scale contents], snap.dsa_v_sc[i].data(), snap.dsa_v_sc[i].size() * 2u);
             std::memcpy([eng->dsa_kv[i].idx_k_scale contents], snap.dsa_idx_k_sc[i].data(), snap.dsa_idx_k_sc[i].size() * 2u);
@@ -3082,7 +3193,7 @@ uint32_t m5x_restore_best_prefix(M5xEngine* eng, const int32_t* prompt_ids, uint
         std::memcpy([eng->mtp_kv.k_cache contents], snap.mtp_k.data(), snap.mtp_k.size());
         std::memcpy([eng->mtp_kv.v_cache contents], snap.mtp_v.data(), snap.mtp_v.size());
         std::memcpy([eng->mtp_kv.idx_k_cache contents], snap.mtp_idx_k.data(), snap.mtp_idx_k.size());
-        if (eng->kv_int8 && !snap.mtp_k_sc.empty()) {
+        if (eng->kv_mode > 0u && !snap.mtp_k_sc.empty()) {
             std::memcpy([eng->mtp_kv.k_scale contents], snap.mtp_k_sc.data(), snap.mtp_k_sc.size() * 2u);
             std::memcpy([eng->mtp_kv.v_scale contents], snap.mtp_v_sc.data(), snap.mtp_v_sc.size() * 2u);
             std::memcpy([eng->mtp_kv.idx_k_scale contents], snap.mtp_idx_k_sc.data(), snap.mtp_idx_k_sc.size() * 2u);

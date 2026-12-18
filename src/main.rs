@@ -92,7 +92,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     turbo: bool,
 
-    /// Quantize DSA & MTP KV + indexer caches to per-token symmetric INT8 (2x smaller KV/snapshots, faster long-context BW)
+    /// DSA & MTP KV cache format: bf16 (lossless), int8 (2x smaller), k8v5 (Basalt Hadamard-256 Q8_0 K + Q5_1 V, 2.2x smaller), qh4 (Hadamard-256 Gaussian 4-bit, 3.6x smaller)
+    #[arg(long, default_value = "bf16")]
+    kv: String,
+
+    /// Legacy alias for --kv int8
     #[arg(long, default_value_t = false)]
     kv_int8: bool,
 
@@ -288,6 +292,21 @@ async fn main() {
         None
     };
 
+    let kv_mode: u32 = if cli.kv_int8 {
+        1
+    } else {
+        match cli.kv.to_ascii_lowercase().as_str() {
+            "bf16" | "fp16" | "none" => 0,
+            "int8" | "q8" => 1,
+            "k8v5" => 2,
+            "qh4" | "fp4" | "k4v4" => 3,
+            other => {
+                eprintln!("Unknown --kv mode '{}'; expected bf16|int8|k8v5|qh4", other);
+                std::process::exit(1);
+            }
+        }
+    };
+
     let opts = EngineOptions {
         max_seq_len: cli.ctx,
         max_chunk: cli.max_chunk,
@@ -297,7 +316,7 @@ async fn main() {
         moe_quant_mode: moe_quant,
         swift_thresh,
         safe_draft_k,
-        kv_int8: cli.kv_int8,
+        kv_mode,
         enable_profile: false,
     };
 

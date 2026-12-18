@@ -121,6 +121,12 @@ namespace m5x {
     X(dsa_idx_k_norm_write_i8) \
     X(dsa_idx_score_multi_i8) \
     X(dsa_attn_splitkv_i8) \
+    X(dsa_kv_write_k8v5) \
+    X(dsa_kv_write_qh4) \
+    X(dsa_attn_splitkv_k8v5) \
+    X(dsa_attn_splitkv_qh4) \
+    X(dsa_attn_splitkv_merge_rot) \
+    X(dsa_attn_nax_prefill_kv) \
     X(q8_gemv_relu2_m1) X(q8_gemv_relu2_m2) X(q8_gemv_relu2_m3) X(q8_gemv_relu2_m4) \
     X(q8_gemv_relu2_m5) X(q8_gemv_relu2_m6) X(q8_gemv_relu2_m7) X(q8_gemv_relu2_m8) \
     X(q8_gemv_relu2_m9) X(q8_gemv_relu2_m10) X(q8_gemv_relu2_m11) X(q8_gemv_relu2_m12) \
